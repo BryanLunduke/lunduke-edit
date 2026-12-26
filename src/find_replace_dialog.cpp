@@ -70,8 +70,9 @@ FindReplaceDialog::FindReplaceDialog(Gtk::Window& parent,
   outer->pack_start(*left, Gtk::PACK_EXPAND_WIDGET);
   outer->pack_start(*buttons, Gtk::PACK_SHRINK);
 
-  auto* search_label = Gtk::manage(new Gtk::Label("Search For:", true));
+  auto* search_label = Gtk::manage(new Gtk::Label("_Search For:", true));
   search_label->set_halign(Gtk::ALIGN_START);
+  search_label->set_mnemonic_widget(search_entry_);
 
   find_btn_ = Gtk::manage(new Gtk::Button("_Find", true));
   find_all_btn_ = Gtk::manage(new Gtk::Button("Find _All", true));
@@ -118,12 +119,12 @@ FindReplaceDialog::FindReplaceDialog(Gtk::Window& parent,
   // places Find All on the first checkbox row; Replace / Replace All keep
   // vertical banding with the rows beside them. Gap from entry to
   // first checkbox is plain kBandSpacing (no stretched search-block slack).
-  band(*make_opt_row(start_at_top_, search_selection_only_), *find_all_btn_,
-       kBandSpacing);
-  band(*make_opt_row(wrap_around_, extend_selection_), *replace_btn_,
-       kBandSpacing);
-  band(*make_opt_row(search_backwards_, entire_word_), *replace_all_btn_,
-       kBandSpacing);
+  auto* opt_row_1 = make_opt_row(start_at_top_, search_selection_only_);
+  auto* opt_row_2 = make_opt_row(wrap_around_, extend_selection_);
+  auto* opt_row_3 = make_opt_row(search_backwards_, entire_word_);
+  band(*opt_row_1, *find_all_btn_, kBandSpacing);
+  band(*opt_row_2, *replace_btn_, kBandSpacing);
+  band(*opt_row_3, *replace_all_btn_, kBandSpacing);
 
   case_sensitive_.set_halign(Gtk::ALIGN_START);
   auto* case_pad = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 0));
@@ -139,6 +140,10 @@ FindReplaceDialog::FindReplaceDialog(Gtk::Window& parent,
   replace_block->pack_start(replace_entry_, Gtk::PACK_SHRINK);
   replace_block->set_margin_top(kBandSpacing);
   left->pack_start(*replace_block, Gtk::PACK_SHRINK);
+
+  // Tab from Search For goes directly to Replace With, then through options.
+  left->set_focus_chain({&search_entry_, replace_block, opt_row_1, opt_row_2,
+                         opt_row_3, &case_sensitive_});
 
   // Cancel at bottom-right, below Replace With — not beside Case Sensitive.
   auto* btn_spacer =

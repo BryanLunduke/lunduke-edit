@@ -624,6 +624,9 @@ private:
   int long_window_line_{-1};
   int long_window_begin_{0};
   int long_window_end_{0};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  std::uint64_t buffer_generation_{0};
+  std::uint64_t find_match_seq_{0};
   std::shared_ptr<LoadState> load_;
   bool loading_{false};
   bool dropping_uris_{false};

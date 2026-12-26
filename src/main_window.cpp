@@ -765,10 +765,6 @@ std::string open_failure_text(const std::string& path, int err, bool non_regular
   return std::string(reason) + "\n" + path;
 }
 
-bool bytes_contain_nul(const std::string& bytes) {
-  return bytes.find('\0') != std::string::npos;
-}
-
 bool text_contains_nul(const Glib::ustring& text) {
   return text.bytes() != std::strlen(text.c_str()) ||
          text.find('\0') != Glib::ustring::npos;
@@ -1406,6 +1402,9 @@ struct MainWindow::LoadState {
 };
 
 MainWindow::~MainWindow() {
+  if (alive_) {
+    *alive_ = false;
+  }
   // Reattach without refreshing the gutter. Child widgets are still
   // alive here; a layout pass during teardown is not.
   if (view_parked_ && doc_buffer_) {
@@ -3825,6 +3824,7 @@ void MainWindow::update_undo_redo_sensitivity() {
 }
 
 void MainWindow::on_buffer_changed() {
+  ++buffer_generation_;
   // A bulk load replaces the buffer in slices. Layout, the long-line
   // tag, and the status line run once after that, from commit_loaded_text.
   // A Replace All commit also fires this once per slice. Leaving it
@@ -5678,6 +5678,27 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
     }
   }
 
+  const auto alive = alive_;
+  const std::uint64_t start_gen = buffer_generation_;
+  const std::uint64_t my_seq = ++find_match_seq_;
+  const bool was_visible = get_visible();
+  bool aborted = false;
+  auto still_valid = [&]() -> bool {
+    if (!*alive) {
+      return false;
+    }
+    if (was_visible && !get_visible()) {
+      return false;
+    }
+    if (text_view_.get_buffer() != buf) {
+      return false;
+    }
+    if (buffer_generation_ != start_gen || find_match_seq_ != my_seq) {
+      return false;
+    }
+    return true;
+  };
+
   auto try_search = [&](const Gtk::TextIter& from, bool wrap_pass) -> bool {
     Gtk::TextIter match_start, match_end;
     Gtk::TextIter cursor = from;
@@ -5752,6 +5773,10 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
         }
         cursor = slice_bound;
         yield_slice();
+        if (!still_valid()) {
+          aborted = true;
+          return false;
+        }
         continue;
       }
       if (!opts.search_selection_only ||
@@ -5810,6 +5835,10 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
           g_main_context_iteration(nullptr, false);
           ++spins;
         }
+        if (!still_valid()) {
+          aborted = true;
+          return false;
+        }
       }
       (void)wrap_pass;
     }
@@ -5818,6 +5847,9 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
 
   if (try_search(start, false)) {
     return true;
+  }
+  if (aborted || !still_valid()) {
+    return false;
   }
   if (opts.wrap_around) {
     Gtk::TextIter wrap_from = opts.search_backwards ? range_end : range_begin;
@@ -8099,13 +8131,14 @@ void MainWindow::on_print() {
   op->set_job_name(current_basename());
   op->set_allow_async(false);
 
-  op->signal_begin_print().connect(
-      [this, op](const Glib::RefPtr<Gtk::PrintContext>& context) {
+  Gtk::PrintOperation* raw_op = op.operator->();
+  sigc::connection begin_conn = op->signal_begin_print().connect(
+      [this, raw_op](const Glib::RefPtr<Gtk::PrintContext>& context) {
         on_begin_print(context);
         const int n_pages = static_cast<int>(print_page_breaks_.size()) + 1;
-        op->set_n_pages(std::max(1, n_pages));
+        raw_op->set_n_pages(std::max(1, n_pages));
       });
-  op->signal_draw_page().connect(
+  sigc::connection draw_conn = op->signal_draw_page().connect(
       sigc::mem_fun(*this, &MainWindow::on_draw_page));
 
   try {
@@ -8124,6 +8157,8 @@ void MainWindow::on_print() {
     run_modal(app_, err);
   }
 
+  begin_conn.disconnect();
+  draw_conn.disconnect();
   print_page_breaks_.clear();
   print_pages_.clear();
 }

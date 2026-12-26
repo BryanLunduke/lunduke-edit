@@ -6,6 +6,8 @@
 #include <glib.h>
 #include <functional>
 #include <glibmm/convert.h>
+#include <glibmm/main.h>
+#include <glibmm/miscutils.h>
 #include <gtkmm/textiter.h>
 #include <gtkmm/clipboard.h>
 #include <gdkmm/cursor.h>
@@ -7828,6 +7830,249 @@ struct EditChecks {
     std::cout << "replace-history end\n";
   }
 
+  static void test_hardening_110_2(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-2 begin\n";
+
+    // H1: confirm_quit() skips windows queued in pending_delete_ and does not
+    // resurrect them or dereference freed windows.
+    {
+      auto* w2 = app.create_window();
+      w2->present();
+      flush_ui();
+      expect(app.live_.count(w2) == 1, "H1: w2 is live");
+      w2->hide();
+      // Do not flush idle yet: w2 is in pending_delete_.
+      expect(app.pending_delete_.count(w2) == 1, "H1: w2 is pending delete");
+      w.text_view_.get_buffer()->set_text("dirty for quit");
+      w.dirty_ = true;
+      g_setenv("LUNDUKE_EDIT_TEST_DISCARD", "cancel", TRUE);
+      const bool quit_ok = app.confirm_quit();
+      g_unsetenv("LUNDUKE_EDIT_TEST_DISCARD");
+      expect(!quit_ok, "H1: confirm_quit cancelled on dirty window");
+      if (app.live_.count(w2) != 0) {
+        expect(!w2->get_visible(), "H1: pending-delete window was not resurrected");
+      }
+      flush_ui();
+      expect(app.live_.count(w2) == 0 && app.pending_delete_.count(w2) == 0,
+             "H1: w2 freed cleanly on idle");
+      w.text_view_.get_buffer()->set_text("");
+      w.text_view_.get_buffer()->set_modified(false);
+      w.dirty_ = false;
+    }
+
+    // H2a: sliced find_match() aborts cleanly when buffer mutates during yield_slice().
+    {
+      auto buf = w.text_view_.get_buffer();
+      std::string big(200 * 1024, 'a');
+      buf->set_text(big);
+      buf->place_cursor(buf->begin());
+      buf->set_modified(false);
+      w.dirty_ = false;
+      bool mutated = false;
+      auto conn = Glib::signal_idle().connect([&]() {
+        if (!mutated) {
+          mutated = true;
+          auto end = buf->end();
+          buf->insert(end, "b");
+        }
+        return false;
+      });
+      FindOptions opts;
+      opts.search_for = "zzzz_no_match";
+      opts.wrap_around = true;
+      const bool found = w.find_match(opts, false);
+      conn.disconnect();
+      expect(!found, "H2a: find_match returns false when buffer mutates mid-scan");
+      expect(mutated, "H2a: idle callback actually mutated buffer during yield_slice");
+      buf->set_text("");
+      buf->set_modified(false);
+      w.dirty_ = false;
+    }
+
+    // H2b: sliced find_match() aborts cleanly when its window is hidden/destroyed
+    // during yield_slice() (no UAF).
+    {
+      auto* w_close = app.create_window();
+      w_close->present();
+      flush_ui();
+      auto buf = w_close->text_view_.get_buffer();
+      std::string big(200 * 1024, 'a');
+      buf->set_text(big);
+      buf->place_cursor(buf->begin());
+      bool closed = false;
+      auto conn = Glib::signal_idle().connect([&]() {
+        if (!closed) {
+          closed = true;
+          w_close->hide();
+        }
+        return false;
+      });
+      FindOptions opts;
+      opts.search_for = "zzzz_no_match";
+      opts.wrap_around = true;
+      const bool found = w_close->find_match(opts, false);
+      conn.disconnect();
+      expect(!found, "H2b: find_match returns false when window closes mid-scan");
+      expect(closed, "H2b: idle callback hid window during yield_slice");
+      flush_ui();
+      expect(app.live_.count(w_close) == 0, "H2b: closed window freed cleanly");
+    }
+
+    // M1: Gtk::PrintOperation with raw-pointer begin_print handler + disconnect
+    // does not leak a reference cycle.
+    {
+      auto op = Gtk::PrintOperation::create();
+      Gtk::PrintOperation* raw_op = op.operator->();
+      const guint refs_before = G_OBJECT(op->gobj())->ref_count;
+      sigc::connection c = op->signal_begin_print().connect(
+          [raw_op](const Glib::RefPtr<Gtk::PrintContext>&) {
+            raw_op->set_n_pages(1);
+          });
+      c.disconnect();
+      const guint refs_after = G_OBJECT(op->gobj())->ref_count;
+      expect(refs_after == refs_before,
+             "M1: PrintOperation refcount unchanged after raw-pointer connect/disconnect");
+    }
+
+    // L2: remember_recent() on read-only XDG_DATA_HOME emits zero Gtk-CRITICAL.
+    {
+      const std::string ro_base = dir + "/ro-data-home";
+      g_mkdir_with_parents(ro_base.c_str(), 0700);
+      ::chmod(ro_base.c_str(), 0555);
+      const char* prev_data = g_getenv("XDG_DATA_HOME");
+      const std::string saved_data = prev_data ? prev_data : "";
+      const bool had_data = prev_data != nullptr;
+      const std::string ro_sub = ro_base + "/sub";
+      g_setenv("XDG_DATA_HOME", ro_sub.c_str(), TRUE);
+
+      int gtk_criticals = 0;
+      const guint hid = g_log_set_handler(
+          "Gtk",
+          static_cast<GLogLevelFlags>(G_LOG_LEVEL_CRITICAL | G_LOG_FLAG_FATAL),
+          [](const gchar*, GLogLevelFlags, const gchar*, gpointer user_data) {
+            ++(*static_cast<int*>(user_data));
+          },
+          &gtk_criticals);
+
+      app.remember_recent(dir + "/ro-test-file.txt");
+
+      g_log_remove_handler("Gtk", hid);
+      if (had_data) {
+        g_setenv("XDG_DATA_HOME", saved_data.c_str(), TRUE);
+      } else {
+        g_unsetenv("XDG_DATA_HOME");
+      }
+      ::chmod(ro_base.c_str(), 0700);
+      ::rmdir(ro_base.c_str());
+      expect(gtk_criticals == 0,
+             "L2: remember_recent emits zero Gtk-CRITICAL on read-only XDG_DATA_HOME");
+    }
+
+    // L3: font and recents.txt refuse symlinks (canary untouched) and cap read size.
+    {
+      const std::string cfg_dir =
+          Glib::build_filename(Glib::get_user_config_dir(), "lunduke-edit");
+      g_mkdir_with_parents(cfg_dir.c_str(), 0700);
+      const std::string font_link = Glib::build_filename(cfg_dir, "font");
+      const std::string rec_link = Glib::build_filename(cfg_dir, "recents.txt");
+      const std::string orig_font_file = read_bytes(font_link);
+      const std::string orig_rec_file = read_bytes(rec_link);
+
+      const std::string font_canary = dir + "/font-canary.txt";
+      write_bytes(font_canary, "CANARY_UNTOUCHED\n");
+      ::unlink(font_link.c_str());
+      expect(::symlink(font_canary.c_str(), font_link.c_str()) == 0,
+             "L3: create font symlink");
+
+      const std::string prev_font = app.font();
+      app.load_font_setting();
+      expect(app.font() != "CANARY_UNTOUCHED",
+             "L3: load_font_setting refuses symlink");
+      app.set_font("Monospace 14", true);
+      expect(read_bytes(font_canary) == "CANARY_UNTOUCHED\n",
+             "L3: set_font leaves symlink canary untouched");
+      struct stat st {};
+      expect(::lstat(font_link.c_str(), &st) == 0 && S_ISLNK(st.st_mode),
+             "L3: font symlink itself not replaced");
+
+      // Size cap check: 128 KiB regular font file must be capped at 64 KiB.
+      ::unlink(font_link.c_str());
+      write_bytes(font_link, std::string(128 * 1024, 'X'));
+      app.load_font_setting();
+      expect(app.font().size() <= 64 * 1024,
+             "L3: load_font_setting caps read at 64 KiB");
+
+      // Atomic normal write still works on non-symlink.
+      ::unlink(font_link.c_str());
+      app.set_font("Monospace 12", true);
+      expect(read_bytes(font_link) == "Monospace 12\n",
+             "L3: atomic set_font writes normal file cleanly");
+      app.set_font(prev_font, false);
+
+      // recents.txt symlink canary.
+      const std::string rec_canary = dir + "/recents-canary.txt";
+      write_bytes(rec_canary, "RECENTS_CANARY\n");
+      ::unlink(rec_link.c_str());
+      expect(::symlink(rec_canary.c_str(), rec_link.c_str()) == 0,
+             "L3: create recents symlink");
+      app.remember_recent(dir + "/some-doc.txt");
+      expect(read_bytes(rec_canary) == "RECENTS_CANARY\n",
+             "L3: remember_recent leaves symlink canary untouched");
+
+      ::unlink(font_link.c_str());
+      ::unlink(rec_link.c_str());
+      ::unlink(font_canary.c_str());
+      ::unlink(rec_canary.c_str());
+      if (!orig_font_file.empty()) {
+        write_bytes(font_link, orig_font_file);
+      }
+      if (!orig_rec_file.empty()) {
+        write_bytes(rec_link, orig_rec_file);
+      }
+    }
+
+    // C1: FindReplaceDialog has _Search For: and Replace _With: mnemonics and
+    // puts Replace With immediately after Search For in the focus chain.
+    {
+      FindReplaceDialog dlg(w, FindOptions{});
+      auto* content = dlg.get_content_area();
+      bool saw_search_mnemonic = false;
+      bool saw_replace_mnemonic = false;
+      bool focus_order_ok = false;
+      std::function<void(Gtk::Widget&)> walk = [&](Gtk::Widget& widget) {
+        if (auto* lbl = dynamic_cast<Gtk::Label*>(&widget)) {
+          const std::string txt = lbl->get_label();
+          if (txt == "_Search For:" && lbl->get_mnemonic_widget() != nullptr) {
+            saw_search_mnemonic = true;
+          }
+          if (txt == "Replace _With:" && lbl->get_mnemonic_widget() != nullptr) {
+            saw_replace_mnemonic = true;
+          }
+        }
+        if (auto* container = dynamic_cast<Gtk::Container*>(&widget)) {
+          auto chain = container->get_focus_chain();
+          if (chain.size() >= 2 &&
+              dynamic_cast<Gtk::Entry*>(chain[0]) != nullptr &&
+              dynamic_cast<Gtk::Box*>(chain[1]) != nullptr) {
+            focus_order_ok = true;
+          }
+          for (auto* child : container->get_children()) {
+            if (child != nullptr) {
+              walk(*child);
+            }
+          }
+        }
+      };
+      walk(*content);
+      expect(saw_search_mnemonic, "C1: _Search For: mnemonic targets entry");
+      expect(saw_replace_mnemonic, "C1: Replace _With: mnemonic targets entry");
+      expect(focus_order_ok, "C1: focus chain moves Search For -> Replace With");
+    }
+
+    std::cout << "hardening-110-2 end\n";
+  }
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -7883,6 +8128,7 @@ struct EditChecks {
     test_throttled_replace(dir);
     test_xdnd(dir);
     test_round9(*w, dir);
+    test_hardening_110_2(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {
