@@ -93,19 +93,24 @@ LineGutter::LineGutter(Gtk::TextView& text_view) : text_view_(text_view) {
       sigc::mem_fun(*this, &LineGutter::follow_view_adjustment));
   follow_view_adjustment();
 
-  auto buf = text_view_.get_buffer();
-  buffer_changed_ = buf->signal_changed().connect(
-      sigc::mem_fun(*this, &LineGutter::on_buffer_changed));
-  mark_set_ = buf->signal_mark_set().connect(
-      [this](const Gtk::TextBuffer::iterator&,
-             const Glib::RefPtr<Gtk::TextBuffer::Mark>&) {
-        queue_draw();
-      });
+  buffer_replaced_ = text_view_.property_buffer().signal_changed().connect(
+      sigc::mem_fun(*this, &LineGutter::follow_view_buffer));
+  follow_view_buffer();
 
-  text_view_.signal_size_allocate().connect_notify(
+  size_alloc_ = text_view_.signal_size_allocate().connect_notify(
       [this](Gtk::Allocation&) { queue_draw(); });
 
   update_width();
+}
+
+LineGutter::~LineGutter() {
+  buffer_replaced_.disconnect();
+  buffer_changed_.disconnect();
+  mark_set_.disconnect();
+  vadj_replaced_.disconnect();
+  vadj_value_changed_.disconnect();
+  vadj_props_changed_.disconnect();
+  size_alloc_.disconnect();
 }
 
 void LineGutter::set_visible_gutter(bool visible) {
@@ -150,6 +155,31 @@ bool LineGutter::follows_text_view_adjustment() const {
   return vadj && bound_vadj_ && vadj == bound_vadj_;
 }
 
+void LineGutter::follow_view_buffer() {
+  buffer_changed_.disconnect();
+  mark_set_.disconnect();
+  bound_buffer_.reset();
+
+  auto buf = text_view_.get_buffer();
+  if (!buf) {
+    return;
+  }
+  bound_buffer_ = buf;
+  buffer_changed_ = buf->signal_changed().connect(
+      sigc::mem_fun(*this, &LineGutter::on_buffer_changed));
+  mark_set_ = buf->signal_mark_set().connect(
+      [this](const Gtk::TextBuffer::iterator&,
+             const Glib::RefPtr<Gtk::TextBuffer::Mark>&) {
+        queue_draw();
+      });
+  refresh();
+}
+
+bool LineGutter::follows_text_view_buffer() const {
+  auto buf = text_view_.get_buffer();
+  return buf && bound_buffer_ && buf == bound_buffer_;
+}
+
 void LineGutter::on_size_allocate(Gtk::Allocation& allocation) {
   Gtk::DrawingArea::on_size_allocate(allocation);
   queue_draw();
@@ -157,6 +187,9 @@ void LineGutter::on_size_allocate(Gtk::Allocation& allocation) {
 
 void LineGutter::update_width() {
   auto buf = text_view_.get_buffer();
+  if (!buf) {
+    return;
+  }
   const int lines = std::max(1, buf->get_line_count());
   int digits = 1;
   for (int n = lines; n >= 10; n /= 10) {

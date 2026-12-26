@@ -36,6 +36,9 @@ public:
 
   // Confirm every open document, then quit the process.
   bool confirm_quit();
+  // Cancel any active async loads and quit cleanly once they unwind.
+  void request_quit();
+  void on_window_load_finished();
 
   // Open these local paths the same way a second launch does. The first
   // path reuses a window that already has the file.
@@ -88,6 +91,8 @@ private:
   std::unordered_set<MainWindow*> live_;
   std::unordered_map<MainWindow*, sigc::connection> pending_delete_;
   bool destroying_{false};
+  bool quit_pending_{false};
+  sigc::connection quit_idle_;
   int reentry_depth_{0};
   std::vector<std::string> deferred_opens_;
 

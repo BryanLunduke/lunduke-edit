@@ -649,6 +649,13 @@ bool replace_following(const std::string& path, const std::string& bytes,
     return false;
   }
 
+  if (existed && ((st.st_mode & 0222) == 0 ||
+                  (::access(path.c_str(), W_OK) != 0 && errno == EACCES))) {
+    error = "This file is read-only. Change its permissions or use Save As to "
+            "save a copy.";
+    return false;
+  }
+
   if (existed && st.st_nlink > 1) {
     return write_in_place_staged(dirfd.get(), dir, base, st, bytes, error);
   }
@@ -2138,6 +2145,13 @@ void MainWindow::build_menus() {
 
   file_menu->append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
 
+  auto* close_i = Gtk::manage(new Gtk::MenuItem("_Close", true));
+  close_i->signal_activate().connect(
+      sigc::mem_fun(*this, &MainWindow::on_close));
+  close_i->add_accelerator("activate", get_accel_group(), GDK_KEY_w,
+                           Gdk::CONTROL_MASK, Gtk::ACCEL_VISIBLE);
+  file_menu->append(*close_i);
+
   auto* exit_i = Gtk::manage(new Gtk::MenuItem("E_xit", true));
   exit_i->signal_activate().connect(sigc::mem_fun(*this, &MainWindow::on_exit));
   exit_i->add_accelerator("activate", get_accel_group(), GDK_KEY_q,
@@ -2574,10 +2588,20 @@ bool MainWindow::open_file_body(const std::string& path) {
     }
   }
   load_.reset();
+  app_.on_window_load_finished();
   if (close_after) {
     on_delete_event(nullptr);
   }
   return ok;
+}
+
+void MainWindow::cancel_load_for_quit() {
+  if (loading_ && load_) {
+    load_->cancel = true;
+    if (load_->cancellable) {
+      load_->cancellable->cancel();
+    }
+  }
 }
 
 void MainWindow::begin_load_chrome(const std::string& path) {
@@ -3843,7 +3867,7 @@ void MainWindow::on_buffer_changed() {
   update_cursor_status();
   sync_long_line_window();
   if (text_view_.get_wrap_mode() != Gtk::WRAP_NONE) {
-    auto buf = text_view_.get_buffer();
+    auto buf = buffer();
     if (buf) {
       auto iter = buf->get_iter_at_mark(buf->get_insert());
       if (iter.get_chars_in_line() >= kLongLineChars) {
@@ -4062,6 +4086,9 @@ bool MainWindow::confirm_discard_or_save(DiscardKind kind) {
 }
 
 void MainWindow::on_new() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   if (!confirm_discard_or_save()) {
     return;
   }
@@ -4109,6 +4136,9 @@ void MainWindow::clear_to_new_document() {
 }
 
 void MainWindow::on_open() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   if (!confirm_discard_or_save()) {
     return;
   }
@@ -4136,6 +4166,9 @@ void MainWindow::on_open() {
 }
 
 void MainWindow::on_open_recent(const std::string& path) {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   if (!confirm_discard_or_save()) {
     return;
   }
@@ -4143,6 +4176,9 @@ void MainWindow::on_open_recent(const std::string& path) {
 }
 
 bool MainWindow::save_to_path(const std::string& path) {
+  if (loading_ || find_scan_.active) {
+    return false;
+  }
   const bool same_loaded =
       !file_path_.empty() && canonical_path(path) == canonical_path(file_path_);
   DiskCheck disk;
@@ -4211,10 +4247,13 @@ bool MainWindow::save_to_path(const std::string& path) {
     return true;
   }
 
-  const Glib::ustring text = text_view_.get_buffer()->get_text();
+  auto doc = buffer();
+  if (!doc) {
+    return false;
+  }
+  const Glib::ustring text = doc->get_text();
   if (virtual_breaks_ > 0 &&
-      static_cast<int>(source_lines_.size()) !=
-          text_view_.get_buffer()->get_line_count()) {
+      static_cast<int>(source_lines_.size()) != doc->get_line_count()) {
     // The per-line record was dropped (for example by a multi-line Replace
     // All), so the display-only breaks can no longer be told apart.
     bool proceed = test_mode();
@@ -4325,7 +4364,12 @@ bool MainWindow::save_document() {
   return save_to_path(file_path_);
 }
 
-void MainWindow::on_save() { save_document(); }
+void MainWindow::on_save() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
+  save_document();
+}
 
 bool MainWindow::save_as_dialog() {
   if (const char* hook = test_save_as()) {
@@ -4365,14 +4409,18 @@ bool MainWindow::save_as_dialog() {
   return save_to_path(ensure_save_as_path(file->get_path()));
 }
 
-void MainWindow::on_save_as() { save_as_dialog(); }
-
-void MainWindow::on_exit() {
-  if (!app_.confirm_quit()) {
+void MainWindow::on_save_as() {
+  if (loading_ || find_scan_.active) {
     return;
   }
+  save_as_dialog();
+}
+
+void MainWindow::on_close() { on_delete_event(nullptr); }
+
+void MainWindow::on_exit() {
   // hide() leaves the process registered as org.lunduke.LundukeEdit.
-  app_.quit();
+  app_.request_quit();
 }
 
 bool MainWindow::on_delete_event(GdkEventAny* /*event*/) {
@@ -4596,6 +4644,9 @@ void MainWindow::swap_generations(std::vector<DocGeneration>& from,
 }
 
 void MainWindow::on_undo() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   auto buf = buffer();
   if (buf && buf->can_undo()) {
     history_replay_ = true;
@@ -4609,6 +4660,9 @@ void MainWindow::on_undo() {
 }
 
 void MainWindow::on_redo() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   auto buf = buffer();
   if (buf && buf->can_redo()) {
     history_replay_ = true;
@@ -4622,14 +4676,28 @@ void MainWindow::on_redo() {
 }
 
 void MainWindow::on_cut() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
   auto clip = Gtk::Clipboard::get();
-  text_view_.get_buffer()->cut_clipboard(clip);
+  buf->cut_clipboard(clip);
   update_undo_redo_sensitivity();
 }
 
 void MainWindow::on_copy() {
+  if (loading_) {
+    return;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
   auto clip = Gtk::Clipboard::get();
-  text_view_.get_buffer()->copy_clipboard(clip);
+  buf->copy_clipboard(clip);
 }
 
 bool MainWindow::read_clipboard_text(const Glib::RefPtr<Gtk::Clipboard>& clip,
@@ -4940,12 +5008,21 @@ void MainWindow::on_window_drag_data_received(
 }
 
 void MainWindow::on_paste() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   g_signal_emit_by_name(text_view_.gobj(), "paste-clipboard");
   update_undo_redo_sensitivity();
 }
 
 void MainWindow::on_select_all() {
-  auto buf = text_view_.get_buffer();
+  if (loading_) {
+    return;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
   buf->select_range(buf->begin(), buf->end());
 }
 
@@ -5003,6 +5080,9 @@ void MainWindow::set_encoding(const std::string& encoding) {
 
 void MainWindow::on_save_encoding_item(Gtk::RadioMenuItem* item,
                                        const std::string& encoding) {
+  if (loading_) {
+    return;
+  }
   if (item && item->get_active() && !seeding_) {
     set_encoding(encoding);
   }
@@ -5114,6 +5194,9 @@ void MainWindow::sync_encoding_radios() {
 }
 
 void MainWindow::on_encoding_utf8() {
+  if (loading_) {
+    return;
+  }
   if (enc_utf8_item_ && enc_utf8_item_->get_active()) {
     if (seeding_) {
       return;
@@ -5123,6 +5206,9 @@ void MainWindow::on_encoding_utf8() {
 }
 
 void MainWindow::on_encoding_latin1() {
+  if (loading_) {
+    return;
+  }
   if (enc_latin1_item_ && enc_latin1_item_->get_active()) {
     if (seeding_) {
       return;
@@ -5221,7 +5307,7 @@ void MainWindow::track_inserted_endings(const Gtk::TextIter& pos,
   if (seeding_ || ending_restore_ || source_lines_.empty()) {
     return;
   }
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (!buf ||
       static_cast<int>(source_lines_.size()) != buf->get_line_count()) {
     source_lines_.clear();
@@ -5254,7 +5340,7 @@ void MainWindow::track_erased_endings(const Gtk::TextIter& start,
   if (seeding_ || ending_restore_ || source_lines_.empty()) {
     return;
   }
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (!buf ||
       static_cast<int>(source_lines_.size()) != buf->get_line_count()) {
     source_lines_.clear();
@@ -5490,32 +5576,25 @@ Gtk::TextSearchFlags MainWindow::search_flags(const FindOptions& opts) const {
 
 bool MainWindow::is_entire_word(const Gtk::TextIter& start,
                                 const Gtk::TextIter& end) const {
-  if (start.editable() && !start.starts_word() && !start.inside_word()) {
-    // starts at non-word is ok if previous isn't word char — use starts_word
-  }
-  auto s = start;
-  auto e = end;
-  // Word boundary: start is start-of-word or start-of-buffer / non-word before
-  bool left_ok = s.starts_word() || s.is_start();
-  if (!left_ok) {
-    auto prev = s;
+  auto is_word_char = [](gunichar c) {
+    return c != 0 && (g_unichar_isalnum(c) || c == '_' || c == '-');
+  };
+  bool left_ok = true;
+  if (!start.is_start()) {
+    auto prev = start;
     if (prev.backward_char()) {
-      gunichar c = prev.get_char();
-      left_ok = !g_unichar_isalnum(c) && c != '_' && c != '-';
-    } else {
-      left_ok = true;
+      left_ok = !is_word_char(prev.get_char());
     }
   }
-  bool right_ok = e.ends_word() || e.is_end();
-  if (!right_ok) {
-    gunichar c = e.get_char();
-    right_ok = (c == 0) || (!g_unichar_isalnum(c) && c != '_' && c != '-');
+  bool right_ok = true;
+  if (!end.is_end()) {
+    right_ok = !is_word_char(end.get_char());
   }
   return left_ok && right_ok;
 }
 
 void MainWindow::ensure_find_marks() {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (!sel_only_start_mark_) {
     sel_only_start_mark_ =
         buf->create_mark("lunduke-sel-only-start", buf->begin(), true);
@@ -5535,7 +5614,7 @@ void MainWindow::ensure_find_marks() {
 }
 
 void MainWindow::pin_selection_only_range() {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   Gtk::TextIter a, b;
   if (!buf->get_selection_bounds(a, b) || a == b) {
     return;
@@ -5568,7 +5647,7 @@ bool MainWindow::selection_matches_needle(const FindOptions& opts,
 
 bool MainWindow::get_search_bounds(const FindOptions& opts, Gtk::TextIter& begin,
                                    Gtk::TextIter& end) {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (opts.search_selection_only) {
     // Prefer the range pinned when Find opened / Selection Only engaged so a
     // successful match (which reselection) does not shrink the search scope.
@@ -5608,7 +5687,7 @@ MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool
   if (opts.search_for.empty()) {
     return FindMatchResult::NotFound;
   }
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   const auto flags = search_flags(opts);
 
   if (!opts.search_selection_only) {
@@ -5690,7 +5769,7 @@ MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool
     if (was_visible && !get_visible()) {
       return false;
     }
-    if (text_view_.get_buffer() != buf) {
+    if (buffer() != buf) {
       return false;
     }
     if (buffer_generation_ != start_gen || find_match_seq_ != my_seq) {
@@ -5869,7 +5948,7 @@ int MainWindow::count_matches(const FindOptions& opts) {
   if (opts.search_for.empty()) {
     return 0;
   }
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   const auto flags = search_flags(opts);
   Gtk::TextIter range_begin, range_end;
   if (!get_search_bounds(opts, range_begin, range_end)) {
@@ -6041,6 +6120,7 @@ void MainWindow::finish_find_scan(bool show_result) {
   // that loop, so the title is the document name while it is open.
   update_title();
 
+  const auto alive = alive_;
   if (show_result && !cancelled && dlg != nullptr && !test_mode()) {
     if (kind == FindScan::Kind::FindAll) {
       Glib::ustring message =
@@ -6062,6 +6142,10 @@ void MainWindow::finish_find_scan(bool show_result) {
       run_modal(app_, info);
     }
   }
+  if (!*alive) {
+    return;
+  }
+  find_scan_.finishing = false;
   update_undo_redo_sensitivity();
   update_status();
   update_title();
@@ -7087,12 +7171,15 @@ void MainWindow::highlight_all_matches(const FindOptions& opts) {
 }
 
 MainWindow::ReplaceResult MainWindow::replace_current(const FindOptions& opts) {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
+  if (!buf) {
+    return ReplaceResult::Aborted;
+  }
   auto matches_needle = [&](const Gtk::TextIter& a, const Gtk::TextIter& b) {
     return a != b && selection_matches_needle(opts, a, b) &&
            (!opts.entire_word || is_entire_word(a, b));
   };
-  auto replace_span = [&](int start_off, int end_off) {
+  auto replace_span = [&](int start_off, int end_off) -> ReplaceResult {
     buf->begin_user_action();
     auto a = buf->get_iter_at_offset(start_off);
     auto b = buf->get_iter_at_offset(end_off);
@@ -7102,15 +7189,19 @@ MainWindow::ReplaceResult MainWindow::replace_current(const FindOptions& opts) {
     buf->end_user_action();
     last_match_valid_ = false;
     update_undo_redo_sensitivity();
-    find_match(opts, true);
+    const auto alive = alive_;
+    const FindMatchResult next = find_match(opts, true);
+    if (!*alive || next == FindMatchResult::Aborted) {
+      return ReplaceResult::Aborted;
+    }
+    return ReplaceResult::Replaced;
   };
 
   Gtk::TextIter sel_a, sel_b;
   const bool have_sel =
       buf->get_selection_bounds(sel_a, sel_b) && sel_a != sel_b;
   if (have_sel && matches_needle(sel_a, sel_b)) {
-    replace_span(sel_a.get_offset(), sel_b.get_offset());
-    return ReplaceResult::Replaced;
+    return replace_span(sel_a.get_offset(), sel_b.get_offset());
   }
 
   // Extend Selection grows the selection past the needle. Replace the match
@@ -7120,8 +7211,7 @@ MainWindow::ReplaceResult MainWindow::replace_current(const FindOptions& opts) {
     auto a = buf->get_iter_at_mark(last_match_start_);
     auto b = buf->get_iter_at_mark(last_match_end_);
     if (matches_needle(a, b)) {
-      replace_span(a.get_offset(), b.get_offset());
-      return ReplaceResult::Replaced;
+      return replace_span(a.get_offset(), b.get_offset());
     }
   }
 
@@ -7147,7 +7237,7 @@ int MainWindow::replace_all(const FindOptions& opts) {
   if (opts.search_for.empty()) {
     return 0;
   }
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   const auto flags = search_flags(opts);
   Gtk::TextIter range_begin, range_end;
   if (!get_search_bounds(opts, range_begin, range_end)) {
@@ -7333,11 +7423,14 @@ bool MainWindow::apply_bulk_replace(int start_off, int end_off,
 }
 
 void MainWindow::on_find() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   // Capture selection before the dialog takes focus so Search Selection Only
   // still has the user range after Find reselection. Clear the pin when Find
   // opens with no selection so a stale range is not reused.
   {
-    auto buf = text_view_.get_buffer();
+    auto buf = buffer();
     Gtk::TextIter a, b;
     if (buf->get_selection_bounds(a, b) && a != b) {
       pin_selection_only_range();
@@ -7374,6 +7467,9 @@ void MainWindow::on_find() {
 
     switch (action) {
       case FindReplaceDialog::Action::Find: {
+        if (find_scan_.active) {
+          cancel_find_scan();
+        }
         if (!bounds_ok()) {
           no_selection();
           return false;
@@ -7418,11 +7514,18 @@ void MainWindow::on_find() {
         return true;
       }
       case FindReplaceDialog::Action::Replace: {
+        if (find_scan_.active) {
+          cancel_find_scan();
+        }
         if (!bounds_ok()) {
           no_selection();
           return false;
         }
+        const auto alive = alive_;
         const ReplaceResult result = replace_current(opts);
+        if (!*alive) {
+          return false;
+        }
         if (result == ReplaceResult::Blocked) {
           Gtk::MessageDialog miss(dlg, "Cannot replace this selection.", false,
                                   Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
@@ -7436,7 +7539,7 @@ void MainWindow::on_find() {
           return false;
         }
         if (result == ReplaceResult::NotFound) {
-          if (!*alive_ || !get_visible()) {
+          if (!get_visible()) {
             return false;
           }
           Gtk::MessageDialog miss(dlg, "Text not found.", false,
@@ -7462,7 +7565,11 @@ void MainWindow::on_find() {
     }
   };
 
+  const auto alive = alive_;
   run_modal(app_, dlg);
+  if (!*alive) {
+    return;
+  }
   find_opts_ = dlg.options();
   // After first successful find, clear start_at_top for Find Next.
   find_opts_.start_at_top = false;
@@ -7472,6 +7579,9 @@ void MainWindow::on_find() {
 }
 
 void MainWindow::on_find_next() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   if (find_opts_.search_for.empty()) {
     on_find();
     return;
@@ -7484,7 +7594,7 @@ void MainWindow::on_find_next() {
     // dialog is not still on screen. The match Find just selected is not
     // a range either: searching only that span finds the same hit again.
     clear_selection_only_range();
-    auto buf = text_view_.get_buffer();
+    auto buf = buffer();
     Gtk::TextIter sel_a, sel_b;
     if (!buf || !buf->get_selection_bounds(sel_a, sel_b) || sel_a == sel_b) {
       last_notice_ = "No text is selected.";
@@ -7534,6 +7644,9 @@ void MainWindow::on_find_next() {
 }
 
 void MainWindow::on_go_to_line() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   Gtk::Dialog dlg("Go to Line", *this, true);
   dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
   dlg.add_button("_Go", Gtk::RESPONSE_OK);
@@ -7546,14 +7659,18 @@ void MainWindow::on_go_to_line() {
   label->set_halign(Gtk::ALIGN_START);
   auto* entry = Gtk::manage(new Gtk::Entry());
   entry->set_activates_default(true);
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   auto iter = buf->get_iter_at_mark(buf->get_insert());
   entry->set_text(std::to_string(iter.get_line() + 1));
   box->pack_start(*label, Gtk::PACK_SHRINK);
   box->pack_start(*entry, Gtk::PACK_SHRINK);
   dlg.show_all();
 
+  const auto alive = alive_;
   if (run_modal(app_, dlg) == Gtk::RESPONSE_OK) {
+    if (!*alive) {
+      return;
+    }
     int line = 0;
     if (!parse_go_to_line(entry->get_text().raw(), line)) {
       Gtk::MessageDialog bad(dlg, "Invalid line number.", false,
@@ -7627,6 +7744,9 @@ void MainWindow::apply_tab_width(int spaces) {
 }
 
 void MainWindow::on_tab_width() {
+  if (loading_) {
+    return;
+  }
   Gtk::Dialog dlg("Tab Width", *this, true);
   dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
   dlg.add_button("_OK", Gtk::RESPONSE_OK);
@@ -7753,6 +7873,9 @@ void MainWindow::apply_font(const Pango::FontDescription& desc,
 }
 
 void MainWindow::on_font() {
+  if (loading_) {
+    return;
+  }
   Gtk::FontChooserDialog dlg("Font", *this);
   dlg.set_font_desc(font_desc_);
   if (run_modal(app_, dlg) == Gtk::RESPONSE_OK) {
@@ -7762,6 +7885,9 @@ void MainWindow::on_font() {
 
 
 void MainWindow::on_page_setup() {
+  if (loading_) {
+    return;
+  }
   if (!print_settings_) {
     print_settings_ = Gtk::PrintSettings::create();
   }
@@ -7807,7 +7933,7 @@ void MainWindow::configure_print_layout(
 }
 
 int MainWindow::next_print_end(int offset) {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (!buf) {
     return offset;
   }
@@ -7837,7 +7963,7 @@ int MainWindow::next_print_end(int offset) {
 double MainWindow::measure_print_chunk(
     const Glib::RefPtr<Gtk::PrintContext>& context, int width_pango, int start,
     int end, double min_height) {
-  auto buf = text_view_.get_buffer();
+  auto buf = buffer();
   if (!buf || end <= start) {
     return min_height;
   }
@@ -8161,6 +8287,9 @@ void MainWindow::on_draw_page(const Glib::RefPtr<Gtk::PrintContext>& context,
 }
 
 void MainWindow::on_print() {
+  if (loading_ || find_scan_.active) {
+    return;
+  }
   if (!print_settings_) {
     print_settings_ = Gtk::PrintSettings::create();
   }

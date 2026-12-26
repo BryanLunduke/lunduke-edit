@@ -1,3 +1,22 @@
+lunduke-edit (1.1.0-3) unstable; urgency=medium
+
+  * Prevent 0-byte data loss on Save while view_parked_ is active: block save
+    and document-mutating actions during async loads and active find/replace
+    scans, and read document content from buffer() instead of text_view_.get_buffer().
+  * Cancel active async loads on Ctrl+Q / Exit and defer Application::quit()
+    until loads unwind so quitting mid-load exits cleanly instead of hanging.
+  * Cancel active find_scan_ before Action::Find/Replace in Find & Replace,
+    reset find_scan_.finishing on exit, handle FindMatchResult::Aborted in
+    replace_current(), and add local alive_ guards across modal calls.
+  * Reconnect LineGutter buffer signals via property_buffer().signal_changed()
+    so line numbers and gutter width stay live after adopt_document_buffer().
+  * Fix Match Entire Words (is_entire_word) to treat '_' and '-' as word
+    characters rather than short-circuiting on Pango word boundaries.
+  * Refuse silently overwriting read-only (0444 / non-writable) files on Save.
+  * Add File -> Close (Ctrl+W) menu item and shortcut.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sat, 26 Dec 2026 13:05:41 -0600
+
 lunduke-edit (1.1.0-2) unstable; urgency=medium
 
   * Fix use-after-free and zombie window resurrection in Application::confirm_quit()

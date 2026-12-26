@@ -158,6 +158,7 @@ Application::Application()
 
 Application::~Application() {
   destroying_ = true;
+  quit_idle_.disconnect();
   for (auto& entry : pending_delete_) {
     entry.second.disconnect();
   }
@@ -507,13 +508,21 @@ void Application::on_open(const Gio::Application::type_vec_files& files,
 
 bool Application::confirm_quit() {
   std::vector<MainWindow*> mains;
+  bool cancelled_any_load = false;
   for (auto* w : get_windows()) {
     if (auto* mw = dynamic_cast<MainWindow*>(w)) {
       if (live_.count(mw) != 0 && pending_delete_.count(mw) == 0 &&
           mw->get_visible()) {
         mains.push_back(mw);
+        if (mw->is_loading()) {
+          mw->cancel_load_for_quit();
+          cancelled_any_load = true;
+        }
       }
     }
+  }
+  if (cancelled_any_load) {
+    return false;
   }
   for (auto* mw : mains) {
     if (live_.count(mw) == 0 || pending_delete_.count(mw) != 0 ||
@@ -526,6 +535,55 @@ bool Application::confirm_quit() {
     }
   }
   return true;
+}
+
+void Application::request_quit() {
+  bool any_loading = false;
+  for (auto* w : get_windows()) {
+    if (auto* mw = dynamic_cast<MainWindow*>(w)) {
+      if (live_.count(mw) != 0 && pending_delete_.count(mw) == 0 &&
+          mw->get_visible() && mw->is_loading()) {
+        mw->cancel_load_for_quit();
+        any_loading = true;
+      }
+    }
+  }
+  if (any_loading) {
+    quit_pending_ = true;
+    return;
+  }
+  quit_pending_ = false;
+  if (!confirm_quit()) {
+    return;
+  }
+  quit();
+}
+
+void Application::on_window_load_finished() {
+  if (!quit_pending_ || destroying_) {
+    return;
+  }
+  for (auto* w : get_windows()) {
+    if (auto* mw = dynamic_cast<MainWindow*>(w)) {
+      if (live_.count(mw) != 0 && pending_delete_.count(mw) == 0 &&
+          mw->get_visible() && mw->is_loading()) {
+        return;
+      }
+    }
+  }
+  if (quit_idle_.connected()) {
+    return;
+  }
+  quit_idle_ = Glib::signal_idle().connect([this]() {
+    if (destroying_ || !quit_pending_) {
+      return false;
+    }
+    quit_pending_ = false;
+    if (confirm_quit()) {
+      quit();
+    }
+    return false;
+  });
 }
 
 void Application::ensure_recents_loaded() {
