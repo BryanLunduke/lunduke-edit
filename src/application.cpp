@@ -18,7 +18,10 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cerrno>
@@ -46,14 +49,33 @@ std::string font_file_path() {
   return Glib::build_filename(config_dir(), "font");
 }
 
-std::string read_fd_all(int fd) {
+constexpr std::size_t kMaxConfigBytes = 64 * 1024;
+
+bool dir_or_ancestor_writable(const std::string& path) {
+  std::string cur = path;
+  while (!cur.empty()) {
+    struct stat st {};
+    if (::stat(cur.c_str(), &st) == 0) {
+      return S_ISDIR(st.st_mode) && ::access(cur.c_str(), W_OK | X_OK) == 0;
+    }
+    const std::string parent = Glib::path_get_dirname(cur);
+    if (parent == cur || parent.empty()) {
+      break;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+std::string read_fd_all(int fd, std::size_t max_bytes = kMaxConfigBytes) {
   if (lseek(fd, 0, SEEK_SET) < 0) {
     return {};
   }
   std::string data;
   char buf[4096];
-  while (true) {
-    const ssize_t n = ::read(fd, buf, sizeof buf);
+  while (data.size() < max_bytes) {
+    const std::size_t want = std::min(sizeof buf, max_bytes - data.size());
+    const ssize_t n = ::read(fd, buf, want);
     if (n == 0) {
       break;
     }
@@ -188,7 +210,8 @@ void Application::on_startup() {
 }
 
 void Application::load_font_setting() {
-  const int fd = ::open(font_file_path().c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd =
+      ::open(font_file_path().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) {
     return;
   }
@@ -215,17 +238,26 @@ void Application::set_font(const std::string& desc, bool persist) {
   }
   font_chosen_ = true;
   const std::string path = font_file_path();
-  const int fd =
-      ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+    // Never follow or replace a symlinked config file.
+    return;
+  }
+  std::string tmpl = Glib::build_filename(config_dir(), ".font.XXXXXX");
+  std::vector<char> tmp_buf(tmpl.begin(), tmpl.end());
+  tmp_buf.push_back('\0');
+  const int fd = ::mkostemp(tmp_buf.data(), O_CLOEXEC);
   if (fd < 0) {
     return;
   }
+  const std::string tmp_path(tmp_buf.data());
   const std::string line = desc + "\n";
-  if (!write_fd_all(fd, line)) {
-    ::close(fd);
-    return;
-  }
+  const bool ok = ::fchmod(fd, 0600) == 0 && write_fd_all(fd, line) &&
+                  ::fsync(fd) == 0;
   ::close(fd);
+  if (!ok || ::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    ::unlink(tmp_path.c_str());
+  }
 }
 
 void Application::set_wrap_text(bool on) { wrap_text_ = on; }
@@ -391,8 +423,12 @@ void Application::open_files(const std::vector<std::string>& paths) {
              focused_->is_empty_untitled()) {
     // Reuse only the focused window, and only while it is still a blank
     // untitled document. Any other document stays where it is.
-    if (focused_->open_file_or_new(paths[0])) {
-      focused_->present();
+    MainWindow* target = focused_;
+    if (target->open_file_or_new(paths[0])) {
+      if (live_.count(target) != 0 && pending_delete_.count(target) == 0 &&
+          target->get_visible()) {
+        target->present();
+      }
     }
     index = 1;
   }
@@ -408,7 +444,9 @@ void Application::open_files(const std::vector<std::string>& paths) {
       destroy_window_now(w);
       continue;
     }
-    w->present();
+    if (live_.count(w) != 0 && pending_delete_.count(w) == 0) {
+      w->present();
+    }
   }
 
   --reentry_depth_;
@@ -471,13 +509,18 @@ bool Application::confirm_quit() {
   std::vector<MainWindow*> mains;
   for (auto* w : get_windows()) {
     if (auto* mw = dynamic_cast<MainWindow*>(w)) {
-      mains.push_back(mw);
+      if (live_.count(mw) != 0 && pending_delete_.count(mw) == 0 &&
+          mw->get_visible()) {
+        mains.push_back(mw);
+      }
     }
   }
   for (auto* mw : mains) {
-    if (!mw->get_visible()) {
-      mw->present();
+    if (live_.count(mw) == 0 || pending_delete_.count(mw) != 0 ||
+        !mw->get_visible()) {
+      continue;
     }
+    mw->present();
     if (!mw->confirm_discard_or_save()) {
       return false;
     }
@@ -490,7 +533,8 @@ void Application::ensure_recents_loaded() {
     return;
   }
   recents_loaded_ = true;
-  const int fd = ::open(recents_file_path().c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd =
+      ::open(recents_file_path().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) {
     return;
   }
@@ -519,15 +563,17 @@ void Application::remember_recent(const std::string& path) {
       path.find('\r') != std::string::npos) {
     return;
   }
-  try {
-    const std::string uri = Glib::filename_to_uri(path);
-    Gtk::RecentManager::get_default()->add_item(uri);
-  } catch (...) {
+  if (dir_or_ancestor_writable(Glib::get_user_data_dir())) {
+    try {
+      const std::string uri = Glib::filename_to_uri(path);
+      Gtk::RecentManager::get_default()->add_item(uri);
+    } catch (...) {
+    }
   }
 
   const std::string file = recents_file_path();
   const int fd =
-      ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd >= 0) {
     if (flock(fd, LOCK_EX) != 0) {
       // A failed lock must not read-modify-write recents.txt.

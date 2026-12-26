@@ -255,10 +255,16 @@ private:
                            const Glib::ustring& text, int bytes);
   void refresh_disk_flags();
 
-  enum class ReplaceResult { Replaced, Found, NotFound, Blocked };
+  // Aborted: the search for the next match stopped early (see
+  // FindMatchResult). Callers must not report "Text not found." for it.
+  enum class ReplaceResult { Replaced, Found, NotFound, Blocked, Aborted };
+  // Aborted: the search stopped early because the window was closed or
+  // hidden, the buffer was replaced or edited, or a newer search started.
+  // That is not the same as NotFound, so callers must not report a miss.
+  enum class FindMatchResult { Found, NotFound, Aborted };
   enum class SearchStep { Miss, Hit, Yield };
 
-  bool find_match(const FindOptions& opts, bool from_next);
+  FindMatchResult find_match(const FindOptions& opts, bool from_next);
   int count_matches(const FindOptions& opts);
   ReplaceResult replace_current(const FindOptions& opts);
   int replace_all(const FindOptions& opts);
@@ -624,6 +630,9 @@ private:
   int long_window_line_{-1};
   int long_window_begin_{0};
   int long_window_end_{0};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  std::uint64_t buffer_generation_{0};
+  std::uint64_t find_match_seq_{0};
   std::shared_ptr<LoadState> load_;
   bool loading_{false};
   bool dropping_uris_{false};

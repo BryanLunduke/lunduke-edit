@@ -1,0 +1,55 @@
+.TH LUNDUKE-EDIT 1 "December 2026" "Lunduke Edit 1.1.0" "User Commands"
+.SH NAME
+lunduke-edit \- a light GTK3 text editor for the Lunduke Computer Operating System
+.SH SYNOPSIS
+.B lunduke-edit
+.RI [ FILE ...]
+.SH DESCRIPTION
+.B lunduke-edit
+is a classic menubar plain-text editor built with GTK3 and GtkSourceView for
+LCOS. It focuses on fast startup, reliable atomic file saving, line-ending and
+character-encoding preservation, multi-level undo/redo, Find & Replace, line
+numbers, and printing.
+.PP
+When invoked with one or more
+.I FILE
+arguments, each local path is opened in an editor window (or raised if already
+open in a running instance). If a specified file does not exist yet, a new
+buffer is prepared for that path.
+.SH KEYBOARD SHORTCUTS
+.TP
+.B Ctrl+N
+New window.
+.TP
+.B Ctrl+O
+Open file.
+.TP
+.B Ctrl+S / Ctrl+Shift+S
+Save / Save As.
+.TP
+.B Ctrl+P
+Print document.
+.TP
+.B Ctrl+W / Ctrl+Q
+Close window / Exit all windows.
+.TP
+.B Ctrl+Z / Ctrl+Y
+Undo / Redo.
+.TP
+.B Ctrl+F / F3 / Shift+F3
+Find & Replace / Find Next / Find Previous.
+.TP
+.B Ctrl+G
+Go to Line.
+.SH FILES
+.TP
+.I ~/.config/lunduke-edit/font
+Persisted editor font description chosen via
+.BR "Text \-> Font" .
+.TP
+.I ~/.config/lunduke-edit/recents.txt
+Recently opened file paths (up to 8 entries).
+.SH AUTHOR
+The Lunduke Journal <https://lunduke.com>
+.SH LICENSE
+GNU General Public License v3.0 or later (GPL-3.0-or-later).

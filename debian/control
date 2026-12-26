@@ -15,7 +15,8 @@ Build-Depends: debhelper-compat (= 13),
  xauth,
  cpulimit,
  xdotool,
- xfwm4
+ xfwm4,
+ dbus-daemon | dbus
 
 Package: lunduke-edit
 Architecture: amd64

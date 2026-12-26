@@ -96,6 +96,8 @@ install_data(
   install_dir: join_paths(get_option('datadir'), 'metainfo'),
 )
 
+install_man('data/lunduke-edit.1')
+
 # App icon: hicolor PNGs are authoritative (Paint pattern). Install only sizes
 # that exist — Bob owns the artwork; see data/icons/README.md.
 # Do not install data/icons/org.lunduke.LundukeEdit-master.png (1024 source).

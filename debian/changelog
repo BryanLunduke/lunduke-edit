@@ -1,3 +1,22 @@
+lunduke-edit (1.1.0-2) unstable; urgency=medium
+
+  * Fix use-after-free and zombie window resurrection in Application::confirm_quit()
+    when windows are queued in pending_delete_.
+  * Guard MainWindow::find_match() across yield_slice() against window close,
+    destruction, buffer replacement, buffer mutation, and re-entrant searches.
+  * Break Gtk::PrintOperation signal_begin_print() reference cycle in on_print().
+  * Guard focused_ against close/destruction during Application::open_files().
+  * Remove unused bytes_contain_nul() helper (0 compiler warnings under -Wall -Wextra).
+  * Skip Gtk::RecentManager::add_item() when user data directory is not writable
+    (fixes Gtk-CRITICAL on read-only $HOME).
+  * Harden ~/.config/lunduke-edit/font and recents.txt with O_NOFOLLOW, 64 KiB
+    read cap, and atomic temp-file + rename writes for font.
+  * Add standard debhelper debian/rules and lunduke-edit(1) manpage.
+  * Add _Search For: mnemonic and direct Search For -> Replace With Tab order in
+    Find & Replace dialog.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Fri, 25 Dec 2026 21:22:00 -0600
+
 lunduke-edit (1.1.0-1) unstable; urgency=medium
 
   * Version bump for LCOS 1.1.0. No functional changes.
