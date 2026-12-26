@@ -69,6 +69,8 @@ public:
   // Asks before dropping unsaved edits. False means the caller must keep
   // the current buffer (Cancel, or Save that did not succeed).
   bool confirm_discard_or_save(DiscardKind kind = DiscardKind::Continue);
+  bool is_loading() const { return loading_; }
+  void cancel_load_for_quit();
 
   // True when this window is a clean untitled document with no text.
   // A second-instance open may reuse it only while it is also focused.
@@ -188,6 +190,7 @@ private:
   void on_save_as();
   void on_page_setup();
   void on_print();
+  void on_close();
   void on_exit();
 
   void on_begin_print(const Glib::RefPtr<Gtk::PrintContext>& context);

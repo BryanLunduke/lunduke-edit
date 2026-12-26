@@ -8168,6 +8168,163 @@ struct EditChecks {
     std::cout << "hardening-110-2 end\n";
   }
 
+  static void test_hardening_110_3(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-3 start\n";
+
+    // C1: save_to_path / on_save blocked while loading_ or view_parked_ is active
+    // and never truncates an existing file to 0 bytes from park_buffer_.
+    {
+      const std::string path = dir + "/c1-parked-save.txt";
+      const std::string original =
+          "ORIGINAL_FILE_A_CONTENT_DO_NOT_WIPE_ME_12345\n";
+      write_bytes(path, original);
+      expect(w.open_file(path), "C1: open original 45-byte file");
+      w.buffer()->insert(w.buffer()->begin(), "DIRTY_");
+      expect(w.dirty_, "C1: document is dirty before mid-load save");
+
+      w.park_document_view();
+      w.loading_ = true;
+      expect(!w.save_to_path(path), "C1: save_to_path blocked while loading_");
+      w.on_save();
+      w.loading_ = false;
+      expect(read_bytes(path) == original,
+             "C1: on-disk file stays 45 bytes (not 0-byte truncated)");
+
+      // Even if view_parked_ is true while loading_ is false, save_to_path()
+      // reads buffer() rather than the empty park_buffer_.
+      expect(w.save_to_path(path),
+             "C1: save_to_path while view_parked_ reads doc buffer");
+      expect(read_bytes(path) == "DIRTY_" + original,
+             "C1: saved content came from doc buffer, not park_buffer_");
+      w.unpark_document_view();
+      ::unlink(path.c_str());
+    }
+
+    // H1: confirm_quit() cancels an active async load instead of hanging.
+    {
+      const std::string big_path = dir + "/h1-cancel-load.txt";
+      write_bytes(big_path, std::string(1024 * 1024, 'x'));
+      w.clear_to_new_document();
+      expect(w.start_async_load(big_path), "H1: start_async_load succeeded");
+      expect(w.is_loading(), "H1: window reports is_loading() == true");
+      expect(!app.confirm_quit(),
+             "H1: confirm_quit defers and cancels active load");
+      w.pump_async_load();
+      w.end_load_chrome();
+      w.loading_ = false;
+      w.load_.reset();
+      ::unlink(big_path.c_str());
+    }
+
+    // H2: finish_find_scan() resets find_scan_.finishing on exit.
+    {
+      w.clear_to_new_document();
+      w.buffer()->set_text("alpha beta alpha");
+      FindOptions opts;
+      opts.search_for = "alpha";
+      opts.start_at_top = true;
+      w.start_find_all(opts, nullptr);
+      while (w.find_scan_.active) {
+        w.on_find_idle();
+      }
+      expect(!w.find_scan_.finishing,
+             "H2: find_scan_.finishing reset to false after finish_find_scan");
+    }
+
+    // M1: LineGutter follows buffer swaps (adopt_document_buffer) and widens
+    // when 1,200 lines are inserted afterwards.
+    {
+      w.clear_to_new_document();
+      w.buffer()->set_text("line1\nline2\nline3\n");
+      flush_ui();
+      auto fresh = Gsv::Buffer::create();
+      fresh->set_text("swapped1\nswapped2\n");
+      w.adopt_document_buffer(fresh);
+      flush_ui();
+      expect(w.gutter_ && w.gutter_->follows_text_view_buffer(),
+             "M1: LineGutter rebinds after adopt_document_buffer");
+      int w_before = 0, h_before = 0;
+      w.gutter_->get_size_request(w_before, h_before);
+
+      std::string many;
+      many.reserve(2400);
+      for (int i = 0; i < 1200; ++i) {
+        many += "x\n";
+      }
+      w.buffer()->insert(w.buffer()->end(), many);
+      flush_ui();
+      int w_after = 0, h_after = 0;
+      w.gutter_->get_size_request(w_after, h_after);
+      expect(w_after > w_before,
+             "M1: LineGutter widens for 4-digit line count after buffer swap");
+    }
+
+    // M2: Match Entire Words treats '_' and '-' as word characters.
+    {
+      w.clear_to_new_document();
+      w.buffer()->set_text("foobar foo_bar foo-bar bar_foo bar-foo (foo) foo");
+      FindOptions opts;
+      opts.search_for = "foo";
+      opts.entire_word = true;
+      opts.start_at_top = true;
+      expect(w.count_matches(opts) == 2,
+             "M2: entire_word rejects foo_bar, foo-bar, bar_foo, bar-foo");
+    }
+
+    // L1: 0444 read-only file in writable directory is NOT silently overwritten.
+    {
+      const std::string ro_path = dir + "/l1-readonly-0444.txt";
+      ::chmod(ro_path.c_str(), 0644);
+      ::unlink(ro_path.c_str());
+      write_bytes(ro_path, "keep me readonly\n");
+      expect(::chmod(ro_path.c_str(), 0444) == 0, "L1: chmod 0444");
+      expect(w.open_file(ro_path), "L1: open 0444 file");
+      w.buffer()->insert(w.buffer()->end(), "edited\n");
+      expect(!w.save_to_path(ro_path),
+             "L1: save_to_path refuses overwriting 0444 file");
+      expect(w.last_save_error_.find("read-only") != std::string::npos,
+             "L1: error explains file is read-only");
+      expect(read_bytes(ro_path) == "keep me readonly\n",
+             "L1: 0444 file content unchanged on disk");
+      ::chmod(ro_path.c_str(), 0644);
+      ::unlink(ro_path.c_str());
+      w.clear_to_new_document();
+    }
+
+    // L2: File -> Close (Ctrl+W) exists in File menu and closes a clean window.
+    {
+      bool found_close = false;
+      auto top = w.menubar_.get_children();
+      if (!top.empty()) {
+        if (auto* file_item = dynamic_cast<Gtk::MenuItem*>(top[0])) {
+          if (auto* sub = file_item->get_submenu()) {
+            for (auto* child : sub->get_children()) {
+              if (auto* mi = dynamic_cast<Gtk::MenuItem*>(child)) {
+                if (mi->get_label() == "_Close") {
+                  found_close = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      expect(found_close, "L2: File menu contains _Close item");
+
+      auto* extra = app.create_window();
+      extra->present();
+      flush_ui();
+      expect(extra->get_visible(), "L2: second window is visible");
+      extra->on_close();
+      flush_ui();
+      expect(app.live_.count(extra) == 0,
+             "L2: on_close() closes and destroys clean second window");
+      expect(w.get_visible(), "L2: primary window stays open");
+    }
+
+    std::cout << "hardening-110-3 end\n";
+  }
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -8224,6 +8381,7 @@ struct EditChecks {
     test_xdnd(dir);
     test_round9(*w, dir);
     test_hardening_110_2(*app.get(), *w, dir);
+    test_hardening_110_3(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {
