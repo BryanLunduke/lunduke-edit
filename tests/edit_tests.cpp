@@ -383,7 +383,7 @@ struct EditChecks {
     buf->set_text("x---x");
     buf->place_cursor(buf->get_iter_at_offset(4));
     o.wrap_around = true;
-    expect(w.find_match(o, true), "find next at cursor");
+    expect(w.find_match(o, true) == MainWindow::FindMatchResult::Found, "find next at cursor");
     expect(selection_text(w) == "x", "found an x");
     Gtk::TextIter a, b;
     expect(buf->get_selection_bounds(a, b), "has selection");
@@ -398,9 +398,9 @@ struct EditChecks {
     o.wrap_around = false;
     w.clear_extend_anchor();
     w.last_match_valid_ = false;
-    expect(w.find_match(o, false), "extend first find");
+    expect(w.find_match(o, false) == MainWindow::FindMatchResult::Found, "extend first find");
     expect(selection_text(w) == "one", "first one");
-    expect(w.find_match(o, false), "extend second find");
+    expect(w.find_match(o, false) == MainWindow::FindMatchResult::Found, "extend second find");
     expect(selection_text(w) == "one two one", "selection grew");
     expect(w.replace_current(o) == MainWindow::ReplaceResult::Replaced,
            "replace grown selection");
@@ -415,7 +415,7 @@ struct EditChecks {
     sel.search_selection_only = true;
     sel.wrap_around = true;
     sel.start_at_top = true;
-    expect(!w.find_match(sel, false), "selection only without selection");
+    expect(w.find_match(sel, false) == MainWindow::FindMatchResult::NotFound, "selection only without selection");
     expect(selection_text(w).empty(), "did not select a hit in the whole buffer");
     expect(w.count_matches(sel) == 0, "count does not search the whole buffer");
     expect(w.replace_all(sel) == 0, "replace all does not search the whole buffer");
@@ -1217,7 +1217,7 @@ struct EditChecks {
     back.wrap_around = false;
     w.clear_extend_anchor();
     w.last_match_valid_ = false;
-    expect(w.find_match(back, false), "search backwards from the top finds c");
+    expect(w.find_match(back, false) == MainWindow::FindMatchResult::Found, "search backwards from the top finds c");
     expect(selection_text(w) == "c", "backwards start selects c");
 
     w.buffer()->set_text("ababa");
@@ -2610,7 +2610,7 @@ struct EditChecks {
     // The first Find selects the match itself. Extend is on in the dialog
     // and must turn off when the dialog closes, without changing that hit.
     w.find_opts_.extend_selection = false;
-    expect(w.find_match(w.find_opts_, false), "find the first one");
+    expect(w.find_match(w.find_opts_, false) == MainWindow::FindMatchResult::Found, "find the first one");
     expect(selection_offset(w) == 0 && selection_text(w) == "one",
            "the first one is selected");
     w.find_opts_.extend_selection = true;
@@ -2676,7 +2676,7 @@ struct EditChecks {
     w.find_opts_.search_selection_only = false;
     w.buffer()->select_range(w.buffer()->begin(),
                              w.buffer()->get_iter_at_offset(3));
-    expect(w.find_match(w.find_opts_, true), "extend reaches the next one");
+    expect(w.find_match(w.find_opts_, true) == MainWindow::FindMatchResult::Found, "extend reaches the next one");
     expect(selection_text(w) == "one two one", "extend grows past the needle");
     w.on_find_dialog_hidden();
     expect(!w.find_opts_.extend_selection, "hide clears extend again");
@@ -3790,7 +3790,7 @@ struct EditChecks {
             return TRUE;
           },
           &gap);
-      expect(!w.find_match(miss, false), "a missing search misses");
+      expect(w.find_match(miss, false) == MainWindow::FindMatchResult::NotFound, "a missing search misses");
       g_source_remove(find_timer);
       std::cout << "round6 find ticks " << gap.count << " max_gap_us "
                 << gap.max_gap << "\n";
@@ -4747,7 +4747,9 @@ struct EditChecks {
     expect(slow.progress_values >= 2 && slow.progress_max > slow.progress_min &&
                slow.progress_max > 0,
            "throttled open progress advances");
-    expect(slow.max_gap_ms < 2000,
+    // Sanitizer builds run ~10x slower (LUNDUKE_EDIT_TEST_TIME_SCALE); the
+    // Release bound stays strictly < 2000 ms (L6).
+    expect(slow.max_gap_ms < 2000 * time_scale(),
            "throttled open does not freeze the main loop for seconds");
     expect(slow.burned && slow.burn_wall >= 1000000, "throttle burn ran");
     expect(burn_ratio <= 0.50,
@@ -7881,9 +7883,10 @@ struct EditChecks {
       FindOptions opts;
       opts.search_for = "zzzz_no_match";
       opts.wrap_around = true;
-      const bool found = w.find_match(opts, false);
+      const auto found = w.find_match(opts, false);
       conn.disconnect();
-      expect(!found, "H2a: find_match returns false when buffer mutates mid-scan");
+      expect(found == MainWindow::FindMatchResult::Aborted,
+             "H2a/L5: find_match returns Aborted (not NotFound) when buffer mutates mid-scan");
       expect(mutated, "H2a: idle callback actually mutated buffer during yield_slice");
       buf->set_text("");
       buf->set_modified(false);
@@ -7911,12 +7914,104 @@ struct EditChecks {
       FindOptions opts;
       opts.search_for = "zzzz_no_match";
       opts.wrap_around = true;
-      const bool found = w_close->find_match(opts, false);
+      const auto found = w_close->find_match(opts, false);
       conn.disconnect();
-      expect(!found, "H2b: find_match returns false when window closes mid-scan");
+      expect(found == MainWindow::FindMatchResult::Aborted,
+             "H2b/M3: find_match returns Aborted (not NotFound) when window closes mid-scan");
       expect(closed, "H2b: idle callback hid window during yield_slice");
       flush_ui();
       expect(app.live_.count(w_close) == 0, "H2b: closed window freed cleanly");
+    }
+
+    // L5: F3 (on_find_next) whose sliced scan is aborted by typing must not
+    // report "Text not found.".
+    {
+      auto buf = w.text_view_.get_buffer();
+      std::string big(200 * 1024, 'a');
+      buf->set_text(big);
+      buf->place_cursor(buf->begin());
+      buf->set_modified(false);
+      w.dirty_ = false;
+      w.find_opts_ = FindOptions{};
+      w.find_opts_.search_for = "zzzz_no_match";
+      w.find_opts_.wrap_around = true;
+      w.last_notice_.clear();
+      bool mutated = false;
+      auto conn = Glib::signal_idle().connect([&]() {
+        if (!mutated) {
+          mutated = true;
+          auto end = buf->end();
+          buf->insert(end, "X");
+        }
+        return false;
+      });
+      w.on_find_next();
+      conn.disconnect();
+      expect(mutated, "L5: idle callback typed into the buffer during the F3 scan");
+      expect(w.last_notice_ != "Text not found.",
+             "L5: aborted F3 scan does not report Text not found");
+      // A real miss still reports it.
+      buf->set_text("abc");
+      buf->place_cursor(buf->begin());
+      w.last_notice_.clear();
+      w.on_find_next();
+      expect(w.last_notice_ == "Text not found.",
+             "L5: a completed F3 miss still reports Text not found");
+      buf->set_text("");
+      buf->set_modified(false);
+      w.dirty_ = false;
+      w.find_opts_ = FindOptions{};
+      w.last_notice_.clear();
+    }
+
+    // M3: F3 whose sliced scan is aborted by the window closing must not
+    // open a "Text not found." dialog, and must not touch the freed window.
+    {
+      auto count_visible_toplevels = []() {
+        int n = 0;
+        GList* l = gtk_window_list_toplevels();
+        for (GList* it = l; it != nullptr; it = it->next) {
+          if (gtk_widget_get_visible(GTK_WIDGET(it->data))) {
+            ++n;
+          }
+        }
+        g_list_free(l);
+        return n;
+      };
+      const int visible_before = count_visible_toplevels();
+      auto* w_close = app.create_window();
+      w_close->present();
+      flush_ui();
+      auto buf = w_close->text_view_.get_buffer();
+      std::string big(200 * 1024, 'a');
+      buf->set_text(big);
+      buf->place_cursor(buf->begin());
+      w_close->find_opts_ = FindOptions{};
+      w_close->find_opts_.search_for = "zzzz_no_match";
+      w_close->find_opts_.wrap_around = true;
+      bool closed = false;
+      auto conn = Glib::signal_idle().connect([&]() {
+        if (!closed) {
+          closed = true;
+          w_close->hide();
+        }
+        return false;
+      });
+      w_close->on_find_next();
+      conn.disconnect();
+      expect(closed, "M3: idle callback hid the window during the F3 scan");
+      flush_ui();
+      if (app.live_.count(w_close) != 0) {
+        expect(w_close->last_notice_ != "Text not found.",
+               "M3: aborted F3 scan on a closing window does not report Text not found");
+      }
+      flush_ui();
+      expect(app.live_.count(w_close) == 0, "M3: closed window freed cleanly");
+      const int visible_after = count_visible_toplevels();
+      std::cout << "M3 visible toplevels before=" << visible_before
+                << " after=" << visible_after << "\n";
+      expect(visible_after == visible_before,
+             "M3: no orphaned Text not found dialog after mid-scan close");
     }
 
     // M1: Gtk::PrintOperation with raw-pointer begin_print handler + disconnect

@@ -5599,14 +5599,14 @@ bool MainWindow::get_search_bounds(const FindOptions& opts, Gtk::TextIter& begin
   return true;
 }
 
-bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
+MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool from_next) {
   struct Reentry {
     Application& app;
     explicit Reentry(Application& a) : app(a) { app.push_reentry(); }
     ~Reentry() { app.pop_reentry(); }
   } reentry(app_);
   if (opts.search_for.empty()) {
-    return false;
+    return FindMatchResult::NotFound;
   }
   auto buf = text_view_.get_buffer();
   const auto flags = search_flags(opts);
@@ -5620,7 +5620,7 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
 
   Gtk::TextIter range_begin, range_end;
   if (!get_search_bounds(opts, range_begin, range_end)) {
-    return false;
+    return FindMatchResult::NotFound;
   }
 
   Gtk::TextIter start;
@@ -5846,16 +5846,23 @@ bool MainWindow::find_match(const FindOptions& opts, bool from_next) {
   };
 
   if (try_search(start, false)) {
-    return true;
+    return FindMatchResult::Found;
   }
+  // A search that stopped early is Aborted, not NotFound: the text may
+  // well be there, the scan just never finished (M3, L5).
   if (aborted || !still_valid()) {
-    return false;
+    return FindMatchResult::Aborted;
   }
   if (opts.wrap_around) {
     Gtk::TextIter wrap_from = opts.search_backwards ? range_end : range_begin;
-    return try_search(wrap_from, true);
+    if (try_search(wrap_from, true)) {
+      return FindMatchResult::Found;
+    }
+    if (aborted || !still_valid()) {
+      return FindMatchResult::Aborted;
+    }
   }
-  return false;
+  return FindMatchResult::NotFound;
 }
 
 int MainWindow::count_matches(const FindOptions& opts) {
@@ -7122,8 +7129,16 @@ MainWindow::ReplaceResult MainWindow::replace_current(const FindOptions& opts) {
     return ReplaceResult::Blocked;
   }
 
-  if (find_match(opts, false)) {
+  const auto alive = alive_;
+  const FindMatchResult found = find_match(opts, false);
+  if (!*alive) {
+    return ReplaceResult::Aborted;
+  }
+  if (found == FindMatchResult::Found) {
     return ReplaceResult::Found;
+  }
+  if (found == FindMatchResult::Aborted) {
+    return ReplaceResult::Aborted;
   }
   return ReplaceResult::NotFound;
 }
@@ -7364,14 +7379,26 @@ void MainWindow::on_find() {
           return false;
         }
         FindOptions o = opts;
-        const bool found = find_match(o, false);
+        // find_match() pumps the main loop, so this window (and the dialog
+        // parented to it) may be gone when it returns. Check the shared
+        // flag before touching any member or the dialog.
+        const auto alive = alive_;
+        const FindMatchResult found = find_match(o, false);
+        if (!*alive) {
+          return false;
+        }
         // Start at Top applies to this search only. The next Find in the
         // dialog continues from the cursor. F3 still forces the flag off.
         if (opts.start_at_top) {
           dlg.clear_start_at_top();
           find_opts_.start_at_top = false;
         }
-        if (!found) {
+        if (found == FindMatchResult::Aborted || !get_visible()) {
+          // Stopped early (window closing, text edited mid-scan, newer
+          // search). Not a miss, so no "Text not found." (M3, L5).
+          return false;
+        }
+        if (found == FindMatchResult::NotFound) {
           Gtk::MessageDialog miss(dlg, "Text not found.", false,
                                   Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
           miss.set_secondary_text(opts.search_for);
@@ -7405,7 +7432,13 @@ void MainWindow::on_find() {
           run_modal(app_, miss);
           return false;
         }
+        if (result == ReplaceResult::Aborted) {
+          return false;
+        }
         if (result == ReplaceResult::NotFound) {
+          if (!*alive_ || !get_visible()) {
+            return false;
+          }
           Gtk::MessageDialog miss(dlg, "Text not found.", false,
                                   Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
           miss.set_secondary_text(opts.search_for);
@@ -7476,7 +7509,19 @@ void MainWindow::on_find_next() {
       pin_selection_only_range();
     }
   }
-  if (!find_match(o, true)) {
+  // find_match() pumps the main loop; this window may be destroyed by the
+  // time it returns, so check the shared flag before touching members.
+  const auto alive = alive_;
+  const FindMatchResult found = find_match(o, true);
+  if (!*alive) {
+    return;
+  }
+  if (found == FindMatchResult::Aborted || !get_visible()) {
+    // Stopped early (window closing, text edited mid-scan, newer search).
+    // Not a miss, so no "Text not found." (M3, L5).
+    return;
+  }
+  if (found == FindMatchResult::NotFound) {
     last_notice_ = "Text not found.";
     if (test_mode()) {
       return;
