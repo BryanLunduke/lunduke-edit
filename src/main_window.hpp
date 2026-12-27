@@ -124,6 +124,14 @@ private:
   static std::string ensure_save_as_path(std::string path);
   static bool parse_go_to_line(const std::string& text, int& line);
   int display_column_at(const Gtk::TextIter& iter) const;
+  bool is_virtual_continuation(int buf_line) const;
+  int logical_line_for_buffer_line(int buf_line) const;
+  int logical_line_count() const;
+  int buffer_line_for_logical_line(int logical_line) const;
+  int logical_display_column_at(const Gtk::TextIter& iter) const;
+  bool on_text_view_key_press(GdkEventKey* event);
+  bool handle_internal_buffer_drop(MainWindow* src_win, int x, int y,
+                                   bool is_move);
   Glib::ustring current_basename() const;
   Glib::RefPtr<Gsv::Buffer> buffer();
 
@@ -422,6 +430,8 @@ private:
     std::size_t commit_suffix_bytes{0};
     std::size_t commit_prefix_nl{0};
     std::size_t commit_suffix_nl{0};
+    std::size_t commit_prefix_non_bmp{0};
+    std::size_t commit_suffix_non_bmp{0};
     std::size_t commit_run{0};
     bool commit_saw_long{false};
   };
@@ -508,6 +518,7 @@ private:
     Glib::RefPtr<Gsv::Buffer> buffer;
     std::size_t utf8_bytes{0};
     std::size_t newline_count{0};
+    std::size_t non_bmp_chars{0};
     bool had_lines{false};
     bool long_line{false};
     std::size_t virtual_breaks{0};
@@ -645,6 +656,7 @@ private:
   // save_to_path would write, derived from these plus encoding and newlines.
   std::size_t utf8_bytes_{0};
   std::size_t newline_count_{0};
+  std::size_t non_bmp_chars_{0};
   bool dirty_{false};
   bool seeding_{false};
   bool overwrite_{false};

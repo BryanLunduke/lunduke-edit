@@ -266,6 +266,16 @@ std::size_t count_newlines(const char* data, std::size_t len) {
       std::count(data, data + len, '\n'));
 }
 
+std::size_t count_non_bmp(const char* data, std::size_t len) {
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < len; ++i) {
+    if ((static_cast<unsigned char>(data[i]) & 0xF8u) == 0xF0u) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 bool has_long_line(const char* data, std::size_t len, std::size_t limit) {
   std::size_t run = 0;
   for (std::size_t i = 0; i < len; ++i) {
@@ -1315,8 +1325,11 @@ MainWindow::MainWindow(Application& app) : app_(app) {
         static_cast<MainWindow*>(user)->handle_drag_data_get(
             widget, context, selection_data, info, time);
       };
+  g_object_set_data(G_OBJECT(text_view_.gobj()), "lunduke-main-window", this);
   g_signal_connect(text_view_.gobj(), "drag-data-get", G_CALLBACK(drag_get_cb),
                    this);
+  text_view_.signal_key_press_event().connect(
+      sigc::mem_fun(*this, &MainWindow::on_text_view_key_press), false);
   text_view_.signal_realize().connect([this]() { sync_primary_selection(); },
                                       true);
   text_view_.property_buffer().signal_changed().connect(
@@ -1451,6 +1464,10 @@ struct MainWindow::LoadState {
 };
 
 MainWindow::~MainWindow() {
+  if (gutter_) {
+    gutter_->set_logical_line_callbacks({}, {}, {});
+  }
+  g_object_set_data(G_OBJECT(text_view_.gobj()), "lunduke-main-window", nullptr);
   release_primary_clipboard();
   restore_primary_clipboard_for_view();
   if (alive_) {
@@ -2068,6 +2085,10 @@ void MainWindow::build_ui() {
   root_.pack_start(info_bar_, Gtk::PACK_SHRINK);
 
   gutter_ = Gtk::manage(new LineGutter(text_view_));
+  gutter_->set_logical_line_callbacks(
+      [this](int buf_line) { return logical_line_for_buffer_line(buf_line); },
+      [this](int buf_line) { return is_virtual_continuation(buf_line); },
+      [this]() { return logical_line_count(); });
   editor_row_.pack_start(*gutter_, Gtk::PACK_SHRINK);
 
   scrolled_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
@@ -3147,6 +3168,20 @@ bool MainWindow::slice_load_decode(const std::shared_ptr<LoadState>& state,
                              static_cast<gssize>(state->raw.size()), &bad)) {
           state->invalid_offset = static_cast<long long>(bad - state->raw.data());
         }
+        if ((state->forced_encoding.empty() ||
+             state->forced_encoding == "UTF-8") &&
+            (state->invalid_offset < 0 ||
+             state->forced_encoding == "UTF-8") &&
+            state->raw.size() >= 3 &&
+            static_cast<unsigned char>(state->raw[0]) == 0xEF &&
+            static_cast<unsigned char>(state->raw[1]) == 0xBB &&
+            static_cast<unsigned char>(state->raw[2]) == 0xBF) {
+          state->raw.erase(0, 3);
+          state->bom = true;
+          if (state->invalid_offset >= 3) {
+            state->invalid_offset -= 3;
+          }
+        }
       }
       state->has_cr =
           std::memchr(state->raw.data(), '\r', state->raw.size()) != nullptr;
@@ -3293,7 +3328,7 @@ bool MainWindow::slice_load_decode(const std::shared_ptr<LoadState>& state,
       } else if (forced == "ISO-8859-1") {
         state->text = Glib::convert(state->norm_out, "UTF-8", "ISO-8859-1");
         state->encoding = "ISO-8859-1";
-      } else if (prefer_utf8_) {
+      } else if (prefer_utf8_ || state->bom) {
         // ustring's string constructor keeps invalid UTF-8 and does not
         // throw, so a Latin-1 byte would be inserted as-is and the open
         // would fail the character-count check.
@@ -3636,8 +3671,7 @@ bool MainWindow::commit_loaded_text(const std::shared_ptr<LoadState>& state) {
       show_info(InfoKind::LongLines,
                 "This file has very long lines. They are shown split into "
                 "shorter display lines so editing stays responsive. The "
-                "split points are not saved; Find does not match across "
-                "them.");
+                "split points are not saved.");
     } else {
       hide_info();
     }
@@ -3741,8 +3775,8 @@ void MainWindow::update_cursor_status() {
     return;
   }
   auto iter = buf->get_iter_at_mark(buf->get_insert());
-  const int line = iter.get_line() + 1;
-  const int col = display_column_at(iter);
+  const int line = logical_line_for_buffer_line(iter.get_line());
+  const int col = logical_display_column_at(iter);
   status_pos_.set_text("Ln " + std::to_string(line) + ", Col " +
                        std::to_string(col));
 }
@@ -3759,7 +3793,9 @@ void MainWindow::update_bytes_status() {
   status_bytes_.set_text(format_bytes(cached_save_bytes()));
   sync_overwrite_status();
   status_enc_.set_text(encoding_label(encoding_) +
-                       (is_utf16(encoding_) && bom_ ? " BOM" : ""));
+                       ((is_utf16(encoding_) || encoding_ == "UTF-8") && bom_
+                            ? " BOM"
+                            : ""));
 }
 
 void MainWindow::update_status() {
@@ -3770,16 +3806,18 @@ void MainWindow::update_status() {
 std::size_t MainWindow::cached_save_bytes() const {
   std::size_t n = 0;
   if (encoding_ == "UTF-8") {
-    n = utf8_bytes_;
+    n = utf8_bytes_ + (bom_ ? 3 : 0);
   } else if (is_utf16(encoding_)) {
-    // Two bytes per character outside surrogate pairs, plus the BOM.
+    // Two bytes per BMP code point, four bytes per non-BMP surrogate pair,
+    // plus the optional 2-byte BOM.
     int chars = 0;
     if (doc_buffer_) {
       chars = doc_buffer_->get_char_count();
     } else if (auto buf = text_view_.get_buffer()) {
       chars = buf->get_char_count();
     }
-    n = static_cast<std::size_t>(std::max(chars, 0)) * 2 + (bom_ ? 2 : 0);
+    n = (static_cast<std::size_t>(std::max(chars, 0)) + non_bmp_chars_) * 2 +
+        (bom_ ? 2 : 0);
   } else if (doc_buffer_) {
     // The view shows an empty scratch buffer while a load is parked.
     // The save size is the document's character count.
@@ -3808,7 +3846,7 @@ std::size_t MainWindow::cached_save_bytes() const {
     return n;
   }
   if (newline_style_ == NewlineStyle::Crlf) {
-    n += newline_count_;
+    n += newline_count_ * (is_utf16(encoding_) ? 2 : 1);
   }
   return n;
 }
@@ -3816,6 +3854,7 @@ std::size_t MainWindow::cached_save_bytes() const {
 void MainWindow::note_loaded_text(const Glib::ustring& text) {
   utf8_bytes_ = text.bytes();
   newline_count_ = count_newlines(text.data(), text.bytes());
+  non_bmp_chars_ = count_non_bmp(text.data(), text.bytes());
 }
 
 void MainWindow::on_text_inserted(const Gtk::TextBuffer::iterator& pos,
@@ -3838,6 +3877,7 @@ void MainWindow::on_text_inserted(const Gtk::TextBuffer::iterator& pos,
   track_inserted_endings(pos, text);
   utf8_bytes_ += text.bytes();
   newline_count_ += count_newlines(text.data(), text.bytes());
+  non_bmp_chars_ += count_non_bmp(text.data(), text.bytes());
   // get_chars_in_line walks the whole line. A bulk load already knows
   // whether any line is long; walking it here is what made a multi-megabyte
   // line take minutes.
@@ -3866,9 +3906,12 @@ void MainWindow::on_text_erased(const Gtk::TextBuffer::iterator& start,
   const Glib::ustring gone = start.get_text(end);
   const std::size_t bytes = gone.bytes();
   const std::size_t newlines = count_newlines(gone.data(), bytes);
+  const std::size_t non_bmp = count_non_bmp(gone.data(), bytes);
   utf8_bytes_ = (bytes > utf8_bytes_) ? 0 : utf8_bytes_ - bytes;
   newline_count_ =
       (newlines > newline_count_) ? 0 : newline_count_ - newlines;
+  non_bmp_chars_ =
+      (non_bmp > non_bmp_chars_) ? 0 : non_bmp_chars_ - non_bmp;
 }
 
 void MainWindow::force_wrap_off() {
@@ -4012,6 +4055,152 @@ int MainWindow::display_column_at(const Gtk::TextIter& iter) const {
     }
   }
   return col + 1;
+}
+
+bool MainWindow::is_virtual_continuation(int buf_line) const {
+  if (virtual_breaks_ == 0 || buf_line <= 0 || source_lines_.empty()) {
+    return false;
+  }
+  const auto prev = static_cast<std::size_t>(buf_line - 1);
+  return prev < source_lines_.size() && source_lines_[prev].kind == 'v';
+}
+
+int MainWindow::logical_line_for_buffer_line(int buf_line) const {
+  if (buf_line <= 0) {
+    return 1;
+  }
+  if (virtual_breaks_ == 0 || source_lines_.empty()) {
+    return buf_line + 1;
+  }
+  const std::size_t limit =
+      std::min(static_cast<std::size_t>(buf_line), source_lines_.size());
+  int v_before = 0;
+  for (std::size_t i = 0; i < limit; ++i) {
+    if (source_lines_[i].kind == 'v') {
+      ++v_before;
+    }
+  }
+  return std::max(1, (buf_line + 1) - v_before);
+}
+
+int MainWindow::logical_line_count() const {
+  Glib::RefPtr<const Gtk::TextBuffer> buf =
+      doc_buffer_ ? Glib::RefPtr<const Gtk::TextBuffer>(doc_buffer_)
+                  : text_view_.get_buffer();
+  const int buf_lines = buf ? std::max(1, buf->get_line_count()) : 1;
+  if (virtual_breaks_ == 0 || source_lines_.empty()) {
+    return buf_lines;
+  }
+  const std::size_t limit =
+      std::min(static_cast<std::size_t>(buf_lines - 1), source_lines_.size());
+  int v_count = 0;
+  for (std::size_t i = 0; i < limit; ++i) {
+    if (source_lines_[i].kind == 'v') {
+      ++v_count;
+    }
+  }
+  return std::max(1, buf_lines - v_count);
+}
+
+int MainWindow::buffer_line_for_logical_line(int logical_line) const {
+  Glib::RefPtr<const Gtk::TextBuffer> buf =
+      doc_buffer_ ? Glib::RefPtr<const Gtk::TextBuffer>(doc_buffer_)
+                  : text_view_.get_buffer();
+  const int buf_lines = buf ? std::max(1, buf->get_line_count()) : 1;
+  if (logical_line <= 1) {
+    return 0;
+  }
+  if (virtual_breaks_ == 0 || source_lines_.empty()) {
+    return std::min(logical_line - 1, buf_lines - 1);
+  }
+  int current = 1;
+  for (int b = 1; b < buf_lines; ++b) {
+    if (!is_virtual_continuation(b)) {
+      ++current;
+      if (current == logical_line) {
+        return b;
+      }
+    }
+  }
+  return buf_lines - 1;
+}
+
+int MainWindow::logical_display_column_at(const Gtk::TextIter& iter) const {
+  const int b = iter.get_line();
+  if (virtual_breaks_ == 0 || b <= 0 || !is_virtual_continuation(b)) {
+    return display_column_at(iter);
+  }
+  int start_b = b;
+  while (start_b > 0 && is_virtual_continuation(start_b)) {
+    --start_b;
+  }
+  auto buf = iter.get_buffer();
+  if (!buf) {
+    return display_column_at(iter);
+  }
+  Gtk::TextIter logical_start = buf->get_iter_at_line(start_b);
+  const int v_crossed = b - start_b;
+  const int logical_chars =
+      iter.get_offset() - logical_start.get_offset() - v_crossed;
+  if (logical_chars > kMaxColumnWalk) {
+    return std::max(0, logical_chars) + 1;
+  }
+  const int tab = std::max(1, tab_width_);
+  int col = 0;
+  for (auto it = logical_start; it.compare(iter) < 0; it.forward_char()) {
+    const gunichar ch = it.get_char();
+    if (ch == '\n') {
+      continue;
+    }
+    if (ch == '\t') {
+      col += tab - (col % tab);
+    } else {
+      col += 1;
+    }
+  }
+  return col + 1;
+}
+
+bool MainWindow::on_text_view_key_press(GdkEventKey* event) {
+  if (event == nullptr || long_window_line_ < 0 ||
+      text_view_.get_wrap_mode() != Gtk::WRAP_NONE) {
+    return false;
+  }
+  const guint disallowed =
+      GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK | GDK_META_MASK;
+  if ((event->state & disallowed) != 0) {
+    return false;
+  }
+  const bool is_end =
+      event->keyval == GDK_KEY_End || event->keyval == GDK_KEY_KP_End;
+  const bool is_home =
+      event->keyval == GDK_KEY_Home || event->keyval == GDK_KEY_KP_Home;
+  if (!is_end && !is_home) {
+    return false;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return false;
+  }
+  auto cur = buf->get_iter_at_mark(buf->get_insert());
+  const int line = cur.get_line();
+  if (line != long_window_line_) {
+    return false;
+  }
+  Gtk::TextIter dest = buf->get_iter_at_line(line);
+  if (is_end && !dest.ends_line()) {
+    dest.forward_to_line_end();
+  }
+  const bool extend = (event->state & GDK_SHIFT_MASK) != 0;
+  if (extend) {
+    buf->move_mark(buf->get_insert(), dest);
+  } else {
+    buf->place_cursor(dest);
+  }
+  sync_long_line_window();
+  text_view_.scroll_to(buf->get_insert());
+  update_cursor_status();
+  return true;
 }
 
 void MainWindow::report_error(const Glib::ustring& primary,
@@ -4392,6 +4581,8 @@ bool MainWindow::save_to_path(const std::string& path) {
                                                  : std::string("\xFE\xFF", 2));
         }
         out_bytes.swap(wide);
+      } else if (encoding_ == "UTF-8" && bom_) {
+        out_bytes.insert(0, "\xEF\xBB\xBF", 3);
       }
     }
   } catch (const Glib::ConvertError& e) {
@@ -4420,6 +4611,12 @@ bool MainWindow::save_to_path(const std::string& path) {
   // scanned as single-byte text either.
   if (virtual_breaks_ == 0 && !is_utf16(encoding_)) {
     std::string scan = out_bytes;
+    if (encoding_ == "UTF-8" && bom_ && scan.size() >= 3 &&
+        static_cast<unsigned char>(scan[0]) == 0xEF &&
+        static_cast<unsigned char>(scan[1]) == 0xBB &&
+        static_cast<unsigned char>(scan[2]) == 0xBF) {
+      scan.erase(0, 3);
+    }
     std::vector<char> kinds;
     normalize_newlines(scan, kinds);
     remember_source_lines(text, kinds);
@@ -4617,7 +4814,9 @@ void MainWindow::abandon_staged_replace() {
     ending_redo_ = std::move(staged_replace_.ending_redo);
     utf8_bytes_ = staged_replace_.utf8_bytes;
     newline_count_ = staged_replace_.newline_count;
+    non_bmp_chars_ = staged_replace_.non_bmp_chars;
     long_line_present_ = staged_replace_.long_line;
+    virtual_breaks_ = staged_replace_.virtual_breaks;
     ending_restore_ = false;
     have_pending_kinds_ = false;
   }
@@ -4628,6 +4827,7 @@ void MainWindow::stage_replace_undo() {
   staged_replace_ = DocGeneration{};
   staged_replace_.utf8_bytes = utf8_bytes_;
   staged_replace_.newline_count = newline_count_;
+  staged_replace_.non_bmp_chars = non_bmp_chars_;
   staged_replace_.had_lines = !source_lines_.empty();
   staged_replace_.long_line = long_line_present_;
   staged_replace_.virtual_breaks = virtual_breaks_;
@@ -4659,6 +4859,7 @@ MainWindow::DocGeneration MainWindow::capture_generation() {
   frame.buffer = doc_buffer_;
   frame.utf8_bytes = utf8_bytes_;
   frame.newline_count = newline_count_;
+  frame.non_bmp_chars = non_bmp_chars_;
   frame.had_lines = !source_lines_.empty();
   frame.long_line = long_line_present_;
   frame.virtual_breaks = virtual_breaks_;
@@ -4680,6 +4881,7 @@ void MainWindow::install_generation(DocGeneration& frame) {
   ending_redo_ = std::move(frame.ending_redo);
   utf8_bytes_ = frame.utf8_bytes;
   newline_count_ = frame.newline_count;
+  non_bmp_chars_ = frame.non_bmp_chars;
   long_line_present_ = frame.long_line;
   virtual_breaks_ = frame.virtual_breaks;
   if (long_line_present_) {
@@ -5309,8 +5511,69 @@ void MainWindow::open_dropped_uris(const std::vector<Glib::ustring>& uris) {
   }
 }
 
+bool MainWindow::handle_internal_buffer_drop(MainWindow* src_win, int x, int y,
+                                             bool is_move) {
+  if (src_win == nullptr || !text_view_.get_editable()) {
+    return false;
+  }
+  auto src_buf = src_win->buffer();
+  auto dst_buf = buffer();
+  if (!src_buf || !dst_buf) {
+    return false;
+  }
+  Gtk::TextIter sel_a;
+  Gtk::TextIter sel_b;
+  if (!src_buf->get_selection_bounds(sel_a, sel_b) || sel_a == sel_b) {
+    return false;
+  }
+  int bx = 0;
+  int by = 0;
+  text_view_.window_to_buffer_coords(Gtk::TEXT_WINDOW_WIDGET, x, y, bx, by);
+  Gtk::TextIter drop_iter;
+  int trailing = 0;
+  text_view_.get_iter_at_position(drop_iter, trailing, bx, by);
+  if (trailing > 0) {
+    drop_iter.forward_char();
+  }
+  const bool same_view = (src_win == this);
+  if (same_view && is_move && drop_iter.compare(sel_a) >= 0 &&
+      drop_iter.compare(sel_b) <= 0) {
+    return false;
+  }
+  const std::string text =
+      src_win->extract_logical_range(src_buf, sel_a, sel_b);
+  if (text.size() > max_paste_bytes()) {
+    report_error("Paste is too large.",
+                 "A single paste is limited to " +
+                     format_bytes(max_paste_bytes()) + ".");
+    return false;
+  }
+  if (same_view) {
+    auto drop_mark = dst_buf->create_mark(drop_iter, true);
+    dst_buf->begin_user_action();
+    if (is_move) {
+      dst_buf->erase(sel_a, sel_b);
+    }
+    auto ins = dst_buf->get_iter_at_mark(drop_mark);
+    const int ins_off = ins.get_offset();
+    auto end_it = dst_buf->insert(ins, text);
+    dst_buf->select_range(dst_buf->get_iter_at_offset(ins_off), end_it);
+    dst_buf->end_user_action();
+    dst_buf->delete_mark(drop_mark);
+  } else {
+    dst_buf->begin_user_action();
+    const int ins_off = drop_iter.get_offset();
+    auto end_it = dst_buf->insert(drop_iter, text);
+    dst_buf->select_range(dst_buf->get_iter_at_offset(ins_off), end_it);
+    dst_buf->end_user_action();
+  }
+  sync_long_line_window();
+  update_status();
+  return true;
+}
+
 void MainWindow::on_drag_data_received(
-    const Glib::RefPtr<Gdk::DragContext>& context, int /*x*/, int /*y*/,
+    const Glib::RefPtr<Gdk::DragContext>& context, int x, int y,
     const Gtk::SelectionData& data, guint /*info*/, guint time) {
 #ifdef LUNDUKE_EDIT_TEST_HOOKS
   if (g_getenv("LUNDUKE_EDIT_TEST_DND_CHILD") != nullptr) {
@@ -5335,6 +5598,30 @@ void MainWindow::on_drag_data_received(
     }
     open_dropped_uris(data.get_uris());
     return;
+  }
+  if (data.get_target() == "GTK_TEXT_BUFFER_CONTENTS") {
+    GtkWidget* src_widget =
+        context ? gtk_drag_get_source_widget(context->gobj()) : nullptr;
+    auto* src_win =
+        src_widget
+            ? static_cast<MainWindow*>(
+                  g_object_get_data(G_OBJECT(src_widget), "lunduke-main-window"))
+            : nullptr;
+    if (src_win != nullptr &&
+        (src_win->virtual_breaks_ > 0 || src_win->long_window_line_ >= 0)) {
+      g_signal_stop_emission_by_name(text_view_.gobj(), "drag-data-received");
+      auto finish = [&](bool ok, bool del) {
+        if (context && gdk_drag_context_get_protocol(context->gobj()) !=
+                           GDK_DRAG_PROTO_NONE) {
+          context->drag_finish(ok, del, time);
+        }
+      };
+      const bool is_move =
+          context && (context->get_selected_action() == Gdk::ACTION_MOVE);
+      const bool ok = handle_internal_buffer_drop(src_win, x, y, is_move);
+      finish(ok, ok && is_move && src_win != this);
+      return;
+    }
   }
   const int len = data.get_length();
   if (len > 0 && static_cast<std::size_t>(len) > max_paste_bytes()) {
@@ -5434,6 +5721,8 @@ void MainWindow::set_encoding(const std::string& encoding) {
   if (is_utf16(encoding_) && !is_utf16(before)) {
     // New UTF-16 files get a BOM, as Windows Notepad writes them.
     bom_ = is_utf16(saved_encoding_) ? bom_ : true;
+  } else if (!is_utf16(encoding_) && is_utf16(before)) {
+    bom_ = (encoding_ == saved_encoding_) ? bom_ : false;
   }
   if (!seeding_) {
     encoding_dirty_ = (encoding_ != saved_encoding_);
@@ -7353,6 +7642,8 @@ bool MainWindow::pump_replace_commit() {
       }
       find_scan_.commit_prefix_bytes += slice.bytes();
       find_scan_.commit_prefix_nl += count_newlines(slice.data(), slice.bytes());
+      find_scan_.commit_prefix_non_bmp +=
+          count_non_bmp(slice.data(), slice.bytes());
       find_scan_.commit_prefix_off += n;
       did = true;
     }
@@ -7416,6 +7707,8 @@ bool MainWindow::pump_replace_commit() {
       }
       find_scan_.commit_suffix_bytes += slice.bytes();
       find_scan_.commit_suffix_nl += count_newlines(slice.data(), slice.bytes());
+      find_scan_.commit_suffix_non_bmp +=
+          count_non_bmp(slice.data(), slice.bytes());
       find_scan_.commit_suffix_off += n;
       did = true;
     }
@@ -7513,6 +7806,10 @@ bool MainWindow::pump_replace_commit() {
         find_scan_.commit_prefix_nl +
         count_newlines(find_scan_.built.data(), find_scan_.built.size()) +
         find_scan_.commit_suffix_nl;
+    non_bmp_chars_ =
+        find_scan_.commit_prefix_non_bmp +
+        count_non_bmp(find_scan_.built.data(), find_scan_.built.size()) +
+        find_scan_.commit_suffix_non_bmp;
     // The previous document's ending stack lives in the undo entry.
     // Edits on this buffer start their own.
     clear_ending_history();
@@ -8355,7 +8652,8 @@ void MainWindow::on_go_to_line() {
   entry->set_activates_default(true);
   auto buf = buffer();
   auto iter = buf->get_iter_at_mark(buf->get_insert());
-  entry->set_text(std::to_string(iter.get_line() + 1));
+  entry->set_text(
+      std::to_string(logical_line_for_buffer_line(iter.get_line())));
   box->pack_start(*label, Gtk::PACK_SHRINK);
   box->pack_start(*entry, Gtk::PACK_SHRINK);
   dlg.show_all();
@@ -8374,11 +8672,11 @@ void MainWindow::on_go_to_line() {
       if (line < 1) {
         line = 1;
       }
-      const int max_line = buf->get_line_count();
+      const int max_line = logical_line_count();
       if (line > max_line) {
         line = max_line;
       }
-      auto dest = buf->get_iter_at_line(line - 1);
+      auto dest = buf->get_iter_at_line(buffer_line_for_logical_line(line));
       buf->place_cursor(dest);
       text_view_.scroll_to(dest);
       update_status();

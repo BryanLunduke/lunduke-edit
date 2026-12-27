@@ -8838,6 +8838,251 @@ struct EditChecks {
     std::cout << "hardening-110-5 end\n";
   }
 
+  static void test_hardening_110_6(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-6 start\n";
+
+    // H1: Intra-window drag-move across 1,000-byte 'v' virtual breaks must
+    // preserve exact logical text with 0 fake newlines on Save.
+    {
+      const std::string pH1 = dir + "/r5-h1-drag.txt";
+      const std::string payload =
+          "Line1\nLine2\n\n" + std::string(25000, 'A') + "\n";
+      write_bytes(pH1, payload);
+      expect(w.open_file(pH1), "H1: open 25014-byte virtual-break file");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "H1: virtual_breaks_ active");
+      expect(g_object_get_data(G_OBJECT(w.text_view_.gobj()),
+                               "lunduke-main-window") == &w,
+             "H1: text_view_ carries MainWindow pointer for internal drops");
+      // Select 3,000 logical chars spanning 2 'v' virtual breaks on line 4.
+      auto sel_start = w.buffer()->get_iter_at_line(3);
+      auto sel_end = w.buffer()->get_iter_at_offset(sel_start.get_offset() + 3002);
+      w.buffer()->select_range(sel_start, sel_end);
+      flush_ui();
+      const std::string logical_sel =
+          w.extract_logical_range(w.buffer(), sel_start, sel_end);
+      expect(logical_sel.size() == 3000 &&
+                 logical_sel.find('\n') == std::string::npos,
+             "H1: selected slice is 3,000 logical chars with 0 newlines");
+      // Drop at top-left (Line 1, offset 0) as an intra-window MOVE.
+      expect(w.handle_internal_buffer_drop(&w, 2, 2, true),
+             "H1: handle_internal_buffer_drop succeeds");
+      flush_ui();
+      expect(w.save_to_path(pH1), "H1: save after intra-window drag-move");
+      const std::string saved = read_bytes(pH1);
+      expect(saved.size() == payload.size(),
+             "H1: saved byte count matches original exactly (0 fake newlines)");
+      const std::size_t nl_orig = static_cast<std::size_t>(
+          std::count(payload.begin(), payload.end(), '\n'));
+      const std::size_t nl_saved = static_cast<std::size_t>(
+          std::count(saved.begin(), saved.end(), '\n'));
+      expect(nl_saved == nl_orig,
+             "H1: saved newline count matches original exactly");
+      ::unlink(pH1.c_str());
+    }
+
+    // M1: End, Shift+End, Home, and Shift+Home on windowed long lines
+    // (4,097..20,000 chars) jump to true logical start/end of line.
+    {
+      const std::string pM1 = dir + "/r5-m1-end.txt";
+      write_bytes(pM1, std::string(10000, 'E'));
+      expect(w.open_file(pM1), "M1: open 10,000-char single-line file");
+      flush_ui();
+      w.buffer()->place_cursor(w.buffer()->begin());
+      w.sync_long_line_window();
+      flush_ui();
+      expect(w.long_window_line_ == 0, "M1: long line window active on line 0");
+
+      auto send_key = [&](guint keyval, guint state) {
+        GdkEventKey ev{};
+        ev.type = GDK_KEY_PRESS;
+        ev.keyval = keyval;
+        ev.state = state;
+        return w.on_text_view_key_press(&ev);
+      };
+
+      expect(send_key(GDK_KEY_End, 0), "M1: End handled on windowed line");
+      expect(w.buffer()->get_iter_at_mark(w.buffer()->get_insert()).get_offset() ==
+                 10000,
+             "M1: End reaches offset 10,000");
+
+      expect(send_key(GDK_KEY_Home, 0), "M1: Home handled on windowed line");
+      expect(w.buffer()->get_iter_at_mark(w.buffer()->get_insert()).get_offset() ==
+                 0,
+             "M1: Home reaches offset 0");
+
+      expect(send_key(GDK_KEY_End, GDK_SHIFT_MASK),
+             "M1: Shift+End handled on windowed line");
+      Gtk::TextIter sa, sb;
+      expect(w.buffer()->get_selection_bounds(sa, sb) && sa.get_offset() == 0 &&
+                 sb.get_offset() == 10000,
+             "M1: Shift+End selects all 10,000 characters");
+
+      w.buffer()->place_cursor(w.buffer()->get_iter_at_offset(10000));
+      w.sync_long_line_window();
+      expect(send_key(GDK_KEY_Home, GDK_SHIFT_MASK),
+             "M1: Shift+Home handled on windowed line");
+      expect(w.buffer()->get_selection_bounds(sa, sb) && sa.get_offset() == 0 &&
+                 sb.get_offset() == 10000,
+             "M1: Shift+Home selects all 10,000 characters from end");
+      ::unlink(pM1.c_str());
+    }
+
+    // M2: abandon_staged_replace restores virtual_breaks_ and non_bmp_chars_.
+    {
+      const std::string pM2 = dir + "/r5-m2-staged.txt";
+      write_bytes(pM2, std::string(25000, 'M'));
+      expect(w.open_file(pM2), "M2: open 25k file");
+      flush_ui();
+      const std::size_t orig_vb = w.virtual_breaks_;
+      const std::size_t orig_nb = w.non_bmp_chars_;
+      expect(orig_vb > 0, "M2: virtual_breaks_ > 0 before staging");
+      w.stage_replace_undo();
+      w.virtual_breaks_ = 0;
+      w.non_bmp_chars_ = 12345;
+      w.abandon_staged_replace();
+      expect(w.virtual_breaks_ == orig_vb,
+             "M2: abandon_staged_replace restores virtual_breaks_");
+      expect(w.non_bmp_chars_ == orig_nb,
+             "M2: abandon_staged_replace restores non_bmp_chars_");
+      ::unlink(pM2.c_str());
+    }
+
+    // M3 & C1: Logical line numbers in Gutter, Status Bar, and Go to Line,
+    // plus updated virtual-break InfoBar banner.
+    {
+      const std::string pM3 = dir + "/r5-m3-logical.txt";
+      write_bytes(pM3, std::string(25000, 'A') + "\nSECOND_LINE");
+      expect(w.open_file(pM3), "M3: open 2-line file with 25k first line");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "M3: virtual_breaks_ active");
+      expect(w.info_label_.get_text().find("Find does not match across") ==
+                 Glib::ustring::npos,
+             "C1: InfoBar no longer claims Find does not match across splits");
+      expect(w.logical_line_count() == 2,
+             "M3: logical_line_count is 2 for 2-line file");
+      expect(!w.is_virtual_continuation(0) &&
+                 w.logical_line_for_buffer_line(0) == 1,
+             "M3: buffer line 0 is logical line 1");
+      expect(w.is_virtual_continuation(1) &&
+                 w.logical_line_for_buffer_line(1) == 1,
+             "M3: buffer line 1 is continuation of logical line 1");
+      const int line2_buf = w.buffer_line_for_logical_line(2);
+      expect(line2_buf == 25,
+             "M3: buffer_line_for_logical_line(2) maps to buffer line 25");
+      expect(!w.is_virtual_continuation(line2_buf) &&
+                 w.logical_line_for_buffer_line(line2_buf) == 2,
+             "M3: buffer line 25 is logical line 2");
+
+      // Cursor on continuation chunk 1 -> Ln 1, Col 1001
+      w.buffer()->place_cursor(w.buffer()->get_iter_at_line(1));
+      w.update_cursor_status();
+      expect(w.status_pos_.get_text() == "Ln 1, Col 1001",
+             "M3: status bar shows Ln 1, Col 1001 on first 'v' continuation");
+
+      // Cursor on SECOND_LINE -> Ln 2, Col 1
+      w.buffer()->place_cursor(w.buffer()->get_iter_at_line(line2_buf));
+      w.update_cursor_status();
+      expect(w.status_pos_.get_text() == "Ln 2, Col 1",
+             "M3: status bar shows Ln 2, Col 1 on SECOND_LINE");
+
+      // Gutter visible line numbers must only include logical numbers (<= 2).
+      w.buffer()->place_cursor(w.buffer()->begin());
+      flush_ui();
+      const auto nums = w.gutter_->visible_line_numbers();
+      expect(!nums.empty() && nums.front() == 1,
+             "M3: gutter starts with logical line 1");
+      for (int n : nums) {
+        expect(n >= 1 && n <= 2,
+               "M3: gutter never paints virtual-break line numbers > 2");
+      }
+      ::unlink(pM3.c_str());
+    }
+
+    // M4: UTF-8 BOM (EF BB BF) stripped into bom_ on load and re-emitted on save.
+    {
+      const std::string pM4 = dir + "/r5-m4-utf8bom.txt";
+      const std::string orig = "\xEF\xBB\xBF" "Hello UTF-8 BOM\n";
+      write_bytes(pM4, orig);
+      expect(w.open_file(pM4), "M4: open UTF-8 BOM file");
+      flush_ui();
+      expect(w.encoding_ == "UTF-8" && w.bom_,
+             "M4: UTF-8 BOM detected into bom_");
+      expect(w.buffer()->get_text() == "Hello UTF-8 BOM\n",
+             "M4: buffer does not contain literal U+FEFF at offset 0");
+      expect(w.status_enc_.get_text() == "UTF-8 BOM",
+             "M4: status bar displays UTF-8 BOM");
+      expect(w.cached_save_bytes() == orig.size(),
+             "M4: cached_save_bytes includes 3-byte UTF-8 BOM (19 bytes)");
+
+      w.buffer()->insert(w.buffer()->begin(), "Z");
+      flush_ui();
+      expect(w.cached_save_bytes() == orig.size() + 1,
+             "M4: cached_save_bytes updates to 20 bytes after typing Z");
+      expect(w.save_to_path(pM4), "M4: save UTF-8 BOM file after typing Z");
+      const std::string saved = read_bytes(pM4);
+      const std::string expected = "\xEF\xBB\xBF" "ZHello UTF-8 BOM\n";
+      expect(saved == expected,
+             "M4: saved bytes preserve leading EF BB BF before typed Z");
+      ::unlink(pM4.c_str());
+    }
+
+    // L1: cached_save_bytes counts UTF-16 surrogate pairs (4 bytes) and
+    // UTF-16 CRLF (2 bytes per CR when source_lines_ is empty).
+    {
+      const std::string pL1 = dir + "/r5-l1-utf16emoji.txt";
+      std::string raw("\xFF\xFE", 2);
+      for (int i = 0; i < 100; ++i) {
+        raw.append("\x3D\xD8\x00\xDE", 4);  // U+1F600 in UTF-16 LE
+      }
+      write_bytes(pL1, raw);
+      expect(w.open_file(pL1), "L1: open 402-byte 100-emoji UTF-16 LE BOM file");
+      flush_ui();
+      expect(w.encoding_ == "UTF-16LE" && w.bom_, "L1: detected UTF-16LE BOM");
+      expect(w.non_bmp_chars_ == 100, "L1: non_bmp_chars_ == 100");
+      expect(w.cached_save_bytes() == 402,
+             "L1: cached_save_bytes == 402 for 100-emoji UTF-16 LE BOM");
+      expect(w.status_bytes_.get_text() == "402 bytes",
+             "L1: status bar displays 402 bytes");
+      ::unlink(pL1.c_str());
+
+      // UTF-16 CRLF with empty source_lines_
+      w.clear_to_new_document();
+      w.set_encoding("UTF-16LE");
+      w.newline_style_ = MainWindow::NewlineStyle::Crlf;
+      w.source_lines_.clear();
+      w.buffer()->set_text("a\nb");
+      flush_ui();
+      // 2 (BOM) + 3 chars * 2 + 1 CR * 2 = 10 bytes
+      expect(w.cached_save_bytes() == 10,
+             "L1: UTF-16 CRLF with empty source_lines_ adds 2 bytes per line");
+    }
+
+    // L2: Application::request_quit() and on_window_load_finished() defer
+    // cleanly while reentry_depth_ > 0.
+    {
+      app.quit_pending_ = false;
+      app.push_reentry();
+      app.request_quit();
+      expect(app.quit_pending_,
+             "L2: request_quit sets quit_pending_ while reentry_depth_ > 0");
+      expect(app.live_.count(&w) == 1,
+             "L2: window still alive during deferred quit");
+      app.on_window_load_finished();
+      expect(!app.quit_idle_.connected(),
+             "L2: on_window_load_finished does not arm quit_idle_ during reentry");
+      app.quit_pending_ = false;
+      app.pop_reentry();
+      flush_ui();
+    }
+
+    w.clear_to_new_document();
+    flush_ui();
+    std::cout << "hardening-110-6 end\n";
+  }
+
+
 
   static int run() {
     failures = 0;
@@ -8898,6 +9143,7 @@ struct EditChecks {
     test_hardening_110_3(*app.get(), *w, dir);
     test_hardening_110_4(*app.get(), *w, dir);
     test_hardening_110_5(*app.get(), *w, dir);
+    test_hardening_110_6(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {
