@@ -1,3 +1,28 @@
+lunduke-edit (1.1.0-6) unstable; urgency=medium
+
+  * Intercept intra-window GTK_TEXT_BUFFER_CONTENTS drag-and-drop when virtual
+    display breaks or long-line windowing are active so moving selected text
+    across 1,000-byte 'v' breaks preserves exact logical text with zero
+    synthetic newlines.
+  * Handle Home, Shift+Home, End, and Shift+End on windowed long lines
+    (4,097..20,000 chars) so cursor movement and selection jump to the true
+    logical start/end of the line and re-center the visible window.
+  * Restore virtual_breaks_ (and non_bmp_chars_) in abandon_staged_replace()
+    when a Replace All commit-swap is cancelled or fails.
+  * Map buffer lines to logical line numbers across Line Gutter (leaving 'v'
+    continuation rows blank), Status Bar (logical Ln and Col), and Go to Line.
+  * Strip leading UTF-8 BOM (EF BB BF) into bom_ on load and re-prepend it on
+    save so typing at offset 0 does not corrupt the BOM; show "UTF-8 BOM" and
+    include the 3-byte BOM in cached_save_bytes().
+  * Count non-BMP UTF-16 surrogate pairs (4 bytes each) and UTF-16 CRLF line
+    endings accurately in cached_save_bytes().
+  * Guard Application::request_quit() and quit_idle_ against reentry_depth_ > 0
+    and resume deferred quits cleanly when nested modal loops unwind.
+  * Remove the outdated "Find does not match across them." clause from the
+    virtual-break InfoBar banner.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sun, 27 Dec 2026 01:48:00 -0600
+
 lunduke-edit (1.1.0-5) unstable; urgency=medium
 
   * Prevent heap-use-after-free crashes when closing the main window while

@@ -411,7 +411,11 @@ void Application::pop_reentry() {
   }
   if (reentry_depth_ == 0) {
     flush_deferred_deletes();
-    drain_deferred_opens();
+    if (quit_pending_ && !destroying_ && !confirming_quit_) {
+      on_window_load_finished();
+    } else {
+      drain_deferred_opens();
+    }
   }
 }
 
@@ -613,6 +617,13 @@ bool Application::confirm_quit() {
 }
 
 void Application::request_quit() {
+  if (destroying_ || confirming_quit_) {
+    return;
+  }
+  if (reentry_depth_ > 0) {
+    quit_pending_ = true;
+    return;
+  }
   bool any_loading = false;
   for (auto* w : get_windows()) {
     if (auto* mw = dynamic_cast<MainWindow*>(w)) {
@@ -635,7 +646,8 @@ void Application::request_quit() {
 }
 
 void Application::on_window_load_finished() {
-  if (!quit_pending_ || destroying_) {
+  if (!quit_pending_ || destroying_ || reentry_depth_ > 0 ||
+      confirming_quit_) {
     return;
   }
   for (auto* w : get_windows()) {
@@ -650,7 +662,8 @@ void Application::on_window_load_finished() {
     return;
   }
   quit_idle_ = Glib::signal_idle().connect([this]() {
-    if (destroying_ || !quit_pending_) {
+    if (destroying_ || !quit_pending_ || reentry_depth_ > 0 ||
+        confirming_quit_) {
       return false;
     }
     quit_pending_ = false;

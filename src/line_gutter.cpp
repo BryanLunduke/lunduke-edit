@@ -21,8 +21,10 @@ struct GutterPaint {
 // returns false when it lands on the empty line after a trailing newline,
 // because that position is the end iterator, even though the line number
 // did advance. Stopping on the false return skips that line.
-std::vector<GutterPaint> collect_gutter_rows(Gtk::TextView& text_view,
-                                             int widget_height) {
+std::vector<GutterPaint> collect_gutter_rows(
+    Gtk::TextView& text_view, int widget_height,
+    const LineGutter::LogicalLineFn& logical_line_for,
+    const LineGutter::IsContinuationFn& is_continuation) {
   std::vector<GutterPaint> rows;
   auto buf = text_view.get_buffer();
   if (!buf) {
@@ -50,10 +52,22 @@ std::vector<GutterPaint> collect_gutter_rows(Gtk::TextView& text_view,
     iter.backward_line();
   }
 
+  const int first_buf_line = iter.get_line();
+  int logical_line =
+      logical_line_for ? logical_line_for(first_buf_line) : (first_buf_line + 1);
+  bool first_row = true;
+
   while (true) {
-    if (iter.get_line() > last_visible) {
+    const int buf_line = iter.get_line();
+    if (buf_line > last_visible) {
       break;
     }
+    const bool continuation = is_continuation && is_continuation(buf_line);
+    if (!first_row && !continuation) {
+      ++logical_line;
+    }
+    first_row = false;
+
     Gdk::Rectangle loc;
     text_view.get_iter_location(iter, loc);
     int wx = 0;
@@ -64,8 +78,8 @@ std::vector<GutterPaint> collect_gutter_rows(Gtk::TextView& text_view,
     if (y > widget_height + loc.get_height()) {
       break;
     }
-    if (y + loc.get_height() >= 0) {
-      rows.push_back(GutterPaint{iter.get_line() + 1, y, loc.get_height()});
+    if (y + loc.get_height() >= 0 && !continuation) {
+      rows.push_back(GutterPaint{logical_line, y, loc.get_height()});
     }
     if (iter.get_line() >= last_line) {
       break;
@@ -118,6 +132,17 @@ void LineGutter::set_visible_gutter(bool visible) {
   set_visible(visible);
   if (visible) {
     update_width();
+  }
+}
+
+void LineGutter::set_logical_line_callbacks(LogicalLineFn logical_line_for,
+                                            IsContinuationFn is_continuation,
+                                            LogicalCountFn logical_count) {
+  logical_line_for_ = std::move(logical_line_for);
+  is_continuation_ = std::move(is_continuation);
+  logical_count_ = std::move(logical_count);
+  if (logical_line_for_ || is_continuation_ || logical_count_) {
+    refresh();
   }
 }
 
@@ -190,7 +215,7 @@ void LineGutter::update_width() {
   if (!buf) {
     return;
   }
-  const int lines = std::max(1, buf->get_line_count());
+  const int lines = std::max(1, logical_count_ ? logical_count_() : buf->get_line_count());
   int digits = 1;
   for (int n = lines; n >= 10; n /= 10) {
     ++digits;
@@ -210,7 +235,8 @@ void LineGutter::update_width() {
 
 std::vector<int> LineGutter::visible_line_numbers() const {
   std::vector<int> numbers;
-  const auto rows = collect_gutter_rows(text_view_, get_allocated_height());
+  const auto rows = collect_gutter_rows(text_view_, get_allocated_height(),
+                                        logical_line_for_, is_continuation_);
   numbers.reserve(rows.size());
   for (const auto& row : rows) {
     numbers.push_back(row.number);
@@ -237,7 +263,8 @@ bool LineGutter::on_draw(const Cairo::RefPtr<Cairo::Context>& cr) {
   auto font_desc = editor_font();
   cr->set_source_rgb(0.35, 0.35, 0.40);
 
-  for (const auto& row : collect_gutter_rows(text_view_, height)) {
+  for (const auto& row : collect_gutter_rows(text_view_, height,
+                                             logical_line_for_, is_continuation_)) {
     auto layout = create_pango_layout(std::to_string(row.number));
     layout->set_font_description(font_desc);
     int tw = 0;
