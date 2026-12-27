@@ -1273,6 +1273,18 @@ MainWindow::MainWindow(Application& app) : app_(app) {
     }
   });
 
+  void (*copy_cb)(GtkTextView*, gpointer) =
+      [](GtkTextView* view, gpointer user) {
+        static_cast<MainWindow*>(user)->handle_copy_clipboard(view);
+      };
+  g_signal_connect(text_view_.gobj(), "copy-clipboard", G_CALLBACK(copy_cb),
+                   this);
+  void (*cut_cb)(GtkTextView*, gpointer) =
+      [](GtkTextView* view, gpointer user) {
+        static_cast<MainWindow*>(user)->handle_cut_clipboard(view);
+      };
+  g_signal_connect(text_view_.gobj(), "cut-clipboard", G_CALLBACK(cut_cb),
+                   this);
   void (*paste_cb)(GtkTextView*, gpointer) =
       [](GtkTextView* view, gpointer user) {
         static_cast<MainWindow*>(user)->handle_paste_clipboard(view);
@@ -2419,6 +2431,7 @@ void MainWindow::load_seed_sample() {
   seeding_ = false;
   long_line_present_ = false;
   long_window_line_ = -1;
+  long_window_dirty_ = false;
   sync_encoding_radios();
   update_title();
   update_status();
@@ -3644,6 +3657,7 @@ void MainWindow::restore_buffer_after_failed_load(
   long_line_present_ =
       has_long_line(previous_text.data(), previous_text.bytes(), kLongLineChars);
   long_window_line_ = -1;
+  long_window_dirty_ = false;
   apply_editor_font_tag();
   sync_long_line_window();
   if (heavy) {
@@ -3778,6 +3792,12 @@ void MainWindow::on_text_inserted(const Gtk::TextBuffer::iterator& pos,
     accepting_cr_ = false;
     return;
   }
+  if (long_window_line_ >= 0 &&
+      (pos.get_line() == long_window_line_ ||
+       (pos.get_line() < long_window_line_ &&
+        text.find('\n') != Glib::ustring::npos))) {
+    long_window_dirty_ = true;
+  }
   track_inserted_endings(pos, text);
   utf8_bytes_ += text.bytes();
   newline_count_ += count_newlines(text.data(), text.bytes());
@@ -3798,6 +3818,13 @@ void MainWindow::on_text_inserted(const Gtk::TextBuffer::iterator& pos,
 
 void MainWindow::on_text_erased(const Gtk::TextBuffer::iterator& start,
                                 const Gtk::TextBuffer::iterator& end) {
+  if (long_window_line_ >= 0 &&
+      ((start.get_line() <= long_window_line_ &&
+        end.get_line() >= long_window_line_) ||
+       (start.get_line() < long_window_line_ &&
+        start.get_line() != end.get_line()))) {
+    long_window_dirty_ = true;
+  }
   track_erased_endings(start, end);
   const Glib::ustring gone = start.get_text(end);
   const std::size_t bytes = gone.bytes();
@@ -4127,6 +4154,7 @@ void MainWindow::clear_to_new_document() {
   seeding_ = false;
   long_line_present_ = false;
   long_window_line_ = -1;
+  long_window_dirty_ = false;
   apply_editor_font_tag();
   sync_encoding_radios();
   maybe_restore_wrap();
@@ -4267,7 +4295,11 @@ bool MainWindow::save_to_path(const std::string& path) {
       dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
       dlg.add_button("_Save Anyway", Gtk::RESPONSE_ACCEPT);
       dlg.set_default_response(Gtk::RESPONSE_CANCEL);
+      const auto alive = alive_;
       proceed = run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+      if (!*alive) {
+        return false;
+      }
     }
     if (!proceed) {
       return false;
@@ -4397,7 +4429,11 @@ bool MainWindow::save_as_dialog() {
   } else {
     dlg.set_current_name("Untitled.txt");
   }
+  const auto alive = alive_;
   if (run_modal(app_, dlg) != Gtk::RESPONSE_ACCEPT) {
+    return false;
+  }
+  if (!*alive) {
     return false;
   }
   auto file = dlg.get_file();
@@ -4675,6 +4711,48 @@ void MainWindow::on_redo() {
   }
 }
 
+std::string MainWindow::extract_logical_range(
+    const Glib::RefPtr<Gsv::Buffer>& buf, const Gtk::TextIter& start,
+    const Gtk::TextIter& end) const {
+  if (!buf || start == end) {
+    return {};
+  }
+  Gtk::TextIter a = start;
+  Gtk::TextIter b = end;
+  if (a.compare(b) > 0) {
+    std::swap(a, b);
+  }
+  // Include characters hidden by long_hidden_tag_ so Copy/Cut on windowed
+  // long lines never silently drops text outside the 4096-char cursor window.
+  const Glib::ustring raw = buf->get_text(a, b, true);
+  if (virtual_breaks_ == 0 ||
+      static_cast<int>(source_lines_.size()) != buf->get_line_count()) {
+    return raw.raw();
+  }
+  const std::string& bytes = raw.raw();
+  std::string out;
+  out.reserve(bytes.size());
+  int line = a.get_line();
+  std::size_t pos = 0;
+  while (pos < bytes.size()) {
+    const std::size_t nl = bytes.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.append(bytes, pos, bytes.size() - pos);
+      break;
+    }
+    out.append(bytes, pos, nl - pos);
+    const bool is_virtual =
+        line >= 0 && static_cast<std::size_t>(line) < source_lines_.size() &&
+        source_lines_[static_cast<std::size_t>(line)].kind == 'v';
+    if (!is_virtual) {
+      out.push_back('\n');
+    }
+    ++line;
+    pos = nl + 1;
+  }
+  return out;
+}
+
 void MainWindow::on_cut() {
   if (loading_ || find_scan_.active) {
     return;
@@ -4683,8 +4761,20 @@ void MainWindow::on_cut() {
   if (!buf) {
     return;
   }
-  auto clip = Gtk::Clipboard::get();
-  buf->cut_clipboard(clip);
+  Gtk::TextIter sel_start;
+  Gtk::TextIter sel_end;
+  if (!buf->get_selection_bounds(sel_start, sel_end)) {
+    return;
+  }
+  const std::string text = extract_logical_range(buf, sel_start, sel_end);
+  if (auto clip = Gtk::Clipboard::get()) {
+    clip->set_text(text);
+  }
+  if (text_view_.get_editable()) {
+    buf->begin_user_action();
+    buf->erase(sel_start, sel_end);
+    buf->end_user_action();
+  }
   update_undo_redo_sensitivity();
 }
 
@@ -4696,8 +4786,25 @@ void MainWindow::on_copy() {
   if (!buf) {
     return;
   }
-  auto clip = Gtk::Clipboard::get();
-  buf->copy_clipboard(clip);
+  Gtk::TextIter sel_start;
+  Gtk::TextIter sel_end;
+  if (!buf->get_selection_bounds(sel_start, sel_end)) {
+    return;
+  }
+  const std::string text = extract_logical_range(buf, sel_start, sel_end);
+  if (auto clip = Gtk::Clipboard::get()) {
+    clip->set_text(text);
+  }
+}
+
+void MainWindow::handle_copy_clipboard(GtkTextView* view) {
+  g_signal_stop_emission_by_name(view, "copy-clipboard");
+  on_copy();
+}
+
+void MainWindow::handle_cut_clipboard(GtkTextView* view) {
+  g_signal_stop_emission_by_name(view, "cut-clipboard");
+  on_cut();
 }
 
 bool MainWindow::read_clipboard_text(const Glib::RefPtr<Gtk::Clipboard>& clip,
@@ -4828,13 +4935,18 @@ void MainWindow::handle_paste_clipboard(GtkTextView* view) {
   // Stop the default handler. It would fetch the clipboard again, so a
   // clipboard owner could swap in a larger payload after the size check.
   g_signal_stop_emission_by_name(view, "paste-clipboard");
-  app_.push_reentry();
+  if (loading_ || find_scan_.active) {
+    return;
+  }
+  const auto alive = alive_;
+  auto& app = app_;
+  app.push_reentry();
   Glib::ustring text;
   const bool ok = read_clipboard_text(Gtk::Clipboard::get(), text);
-  if (ok) {
+  if (*alive && ok && !loading_ && !find_scan_.active) {
     insert_pasted_text(text);
   }
-  app_.pop_reentry();
+  app.pop_reentry();
 }
 
 bool MainWindow::on_text_button_press(GdkEventButton* event) {
@@ -4863,20 +4975,22 @@ bool MainWindow::on_text_button_press(GdkEventButton* event) {
   if (event->time != 0) {
     last_middle_paste_time_ = event->time;
   }
-  if (same_gesture) {
+  if (same_gesture || loading_ || find_scan_.active) {
     return true;
   }
   // GTK pastes the primary selection on middle-button press, at the click.
   // Consume the press so that gesture does not run, then insert once at the
   // pointer after the size check.
-  app_.push_reentry();
+  const auto alive = alive_;
+  auto& app = app_;
+  app.push_reentry();
   Glib::ustring text;
   const bool ok = read_clipboard_text(
       Gtk::Clipboard::get(GDK_SELECTION_PRIMARY), text);
-  if (ok) {
+  if (*alive && ok && !loading_ && !find_scan_.active) {
     insert_primary_paste(text, event);
   }
-  app_.pop_reentry();
+  app.pop_reentry();
   return true;
 }
 
@@ -4904,15 +5018,43 @@ bool selection_is_uri_list(const Gtk::SelectionData& data) {
 
 }  // namespace
 
+std::vector<Glib::ustring> MainWindow::parse_uri_list_fallback(const char* raw,
+                                                               int len) {
+  std::vector<Glib::ustring> uris;
+  if (raw == nullptr || len <= 0) {
+    return uris;
+  }
+  std::string text(raw, static_cast<std::size_t>(len));
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    std::size_t end = text.find_first_of("\r\n", pos);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    if (end > pos && text[pos] != '#') {
+      uris.emplace_back(text.substr(pos, end - pos));
+    }
+    pos = end + 1;
+  }
+  return uris;
+}
+
 void MainWindow::open_dropped_uris(const std::vector<Glib::ustring>& uris) {
-  if (dropping_uris_ || uris.empty()) {
+  if (dropping_uris_ || uris.empty() || loading_ || find_scan_.active) {
     return;
   }
+  const auto alive = alive_;
+  auto& app = app_;
   dropping_uris_ = true;
   struct Clear {
-    bool& flag;
-    ~Clear() { flag = false; }
-  } clear{dropping_uris_};
+    std::shared_ptr<bool> alive;
+    bool* flag;
+    ~Clear() {
+      if (*alive) {
+        *flag = false;
+      }
+    }
+  } clear{alive, &dropping_uris_};
 
   std::vector<std::string> paths;
   bool remote = false;
@@ -4926,16 +5068,22 @@ void MainWindow::open_dropped_uris(const std::vector<Glib::ustring>& uris) {
   }
   if (remote) {
     report_error("Cannot open this location.", "Only local files can be opened.");
+    if (!*alive) {
+      return;
+    }
   }
   if (paths.empty()) {
     return;
   }
-  if (!confirm_discard_or_save()) {
+  if (!confirm_discard_or_save() || !*alive) {
     return;
   }
   open_file(paths.front(), true);
+  if (!*alive) {
+    return;
+  }
   if (paths.size() > 1) {
-    app_.open_documents(
+    app.open_documents(
         std::vector<std::string>(paths.begin() + 1, paths.end()));
   }
 }
@@ -4950,6 +5098,14 @@ void MainWindow::on_drag_data_received(
     fflush(stdout);
   }
 #endif
+  if (loading_ || find_scan_.active) {
+    g_signal_stop_emission_by_name(text_view_.gobj(), "drag-data-received");
+    if (context && gdk_drag_context_get_protocol(context->gobj()) !=
+                       GDK_DRAG_PROTO_NONE) {
+      context->drag_finish(false, false, time);
+    }
+    return;
+  }
   if (selection_is_uri_list(data)) {
     g_signal_stop_emission_by_name(text_view_.gobj(), "drag-data-received");
     if (context && gdk_drag_context_get_protocol(context->gobj()) !=
@@ -4982,27 +5138,21 @@ void MainWindow::on_window_drag_data_received(
     return;
   }
   g_signal_stop_emission_by_name(gobj(), "drag-data-received");
+  if (loading_ || find_scan_.active) {
+    if (context && gdk_drag_context_get_protocol(context->gobj()) !=
+                       GDK_DRAG_PROTO_NONE) {
+      context->drag_finish(false, false, time);
+    }
+    return;
+  }
   if (context && gdk_drag_context_get_protocol(context->gobj()) !=
                      GDK_DRAG_PROTO_NONE) {
     context->drag_finish(true, false, time);
   }
   std::vector<Glib::ustring> uris = data.get_uris();
   if (uris.empty()) {
-    const char* raw = reinterpret_cast<const char*>(data.get_data());
-    if (raw != nullptr && data.get_length() > 0) {
-      std::string text(raw, static_cast<std::size_t>(data.get_length()));
-      std::size_t pos = 0;
-      while (pos < text.size()) {
-        std::size_t end = text.find_first_of("\r\n", pos);
-        if (end == std::string::npos) {
-          end = text.size();
-        }
-        if (end > pos) {
-          uris.emplace_back(text.substr(pos, end - pos));
-        }
-        pos = end + 1;
-      }
-    }
+    uris = parse_uri_list_fallback(
+        reinterpret_cast<const char*>(data.get_data()), data.get_length());
   }
   open_dropped_uris(uris);
 }
@@ -5089,9 +5239,10 @@ void MainWindow::on_save_encoding_item(Gtk::RadioMenuItem* item,
 }
 
 bool MainWindow::reopen_with_encoding(const std::string& encoding) {
-  if (file_path_.empty() || loading_) {
+  if (file_path_.empty() || loading_ || find_scan_.active) {
     return false;
   }
+  const auto alive = alive_;
   if (dirty_) {
     bool discard = false;
     if (const char* hook = test_discard()) {
@@ -5107,6 +5258,9 @@ bool MainWindow::reopen_with_encoding(const std::string& encoding) {
       dlg.add_button("_Discard and Reopen", Gtk::RESPONSE_ACCEPT);
       dlg.set_default_response(Gtk::RESPONSE_CANCEL);
       discard = run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+      if (!*alive) {
+        return false;
+      }
     }
     if (!discard) {
       return false;
@@ -5115,6 +5269,9 @@ bool MainWindow::reopen_with_encoding(const std::string& encoding) {
   const std::string path = file_path_;
   reopen_forced_ = encoding;
   const bool ok = open_file_body(path);
+  if (!*alive) {
+    return ok;
+  }
   reopen_forced_.clear();
   return ok;
 }
@@ -5131,11 +5288,17 @@ void MainWindow::show_info(InfoKind kind, const Glib::ustring& text) {
   info_bar_.set_message_type(kind == InfoKind::LongLines || kind == InfoKind::SaveHint
                                  ? Gtk::MESSAGE_INFO
                                  : Gtk::MESSAGE_WARNING);
-  if (kind == InfoKind::InvalidUtf8 || kind == InfoKind::SaveHint) {
-    info_bar_.add_button("Reopen as _UTF-8", 1);
-  }
   if (kind == InfoKind::InvalidUtf8) {
+    info_bar_.add_button("Reopen as _UTF-8", 1);
     info_bar_.add_button("_Keep Latin-1", Gtk::RESPONSE_CLOSE);
+  } else if (kind == InfoKind::SaveHint) {
+    if (encoding_ == "UTF-16LE") {
+      info_bar_.add_button("Reopen as UTF-16 _LE", 3);
+    } else if (encoding_ == "UTF-16BE") {
+      info_bar_.add_button("Reopen as UTF-16 _BE", 4);
+    } else {
+      info_bar_.add_button("Reopen as _UTF-8", 1);
+    }
   }
   if (kind == InfoKind::Replaced) {
     info_bar_.add_button("Reopen as _Latin-1", 2);
@@ -5156,6 +5319,8 @@ void MainWindow::on_info_response(int response) {
     reopen_with_encoding("ISO-8859-1");
   } else if (response == 3) {
     reopen_with_encoding("UTF-16LE");
+  } else if (response == 4) {
+    reopen_with_encoding("UTF-16BE");
   }
 }
 
@@ -5459,11 +5624,12 @@ void MainWindow::sync_long_line_window() {
     long_window_line_ = -1;
     long_window_begin_ = 0;
     long_window_end_ = 0;
+    long_window_dirty_ = false;
   };
 
   if (text_view_.get_wrap_mode() != Gtk::WRAP_NONE) {
     long_line_present_ = false;
-    if (long_window_line_ >= 0) {
+    if (long_window_line_ >= 0 || long_window_dirty_) {
       clear_hide();
     }
     return;
@@ -5483,7 +5649,7 @@ void MainWindow::sync_long_line_window() {
   }
 
   if (content <= kLongLineWindow) {
-    if (long_window_line_ == line) {
+    if (long_window_line_ == line || long_window_dirty_) {
       clear_hide();
       if (content < kLongLineChars) {
         long_line_present_ = false;
@@ -5510,7 +5676,8 @@ void MainWindow::sync_long_line_window() {
   const int line_start_off = line_start.get_offset();
   syncing_long_line_ = true;
   const bool modified = buf->get_modified();
-  if (long_window_line_ == line && long_window_end_ > long_window_begin_) {
+  if (!long_window_dirty_ && long_window_line_ == line &&
+      long_window_end_ > long_window_begin_) {
     if (vis_begin > long_window_begin_) {
       buf->apply_tag(long_hidden_tag_,
                      buf->get_iter_at_offset(line_start_off + long_window_begin_),
@@ -5544,6 +5711,7 @@ void MainWindow::sync_long_line_window() {
   long_window_line_ = line;
   long_window_begin_ = vis_begin;
   long_window_end_ = vis_end;
+  long_window_dirty_ = false;
   preserve_modified(modified);
   syncing_long_line_ = false;
 }

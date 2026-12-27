@@ -92,9 +92,11 @@ private:
   std::unordered_map<MainWindow*, sigc::connection> pending_delete_;
   bool destroying_{false};
   bool quit_pending_{false};
+  bool confirming_quit_{false};
   sigc::connection quit_idle_;
   int reentry_depth_{0};
   std::vector<std::string> deferred_opens_;
+  std::vector<Glib::ustring> deferred_non_native_;
 
   std::vector<std::string> recents_;
   bool recents_loaded_{false};

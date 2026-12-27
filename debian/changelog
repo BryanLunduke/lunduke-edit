@@ -1,3 +1,27 @@
+lunduke-edit (1.1.0-4) unstable; urgency=medium
+
+  * Fix silent data loss on Copy/Cut of windowed long lines (4,097..20,000 chars)
+    and stop injecting virtual line breaks into the clipboard on >20,000-char
+    lines by intercepting copy-clipboard/cut-clipboard and extracting logical text.
+  * Guard drag-and-drop (URI and plain-text) against active async loads and find
+    scans, and protect open_dropped_uris() state cleanup across nested modals with
+    alive_.
+  * Prevent drain_deferred_opens() from running inside Application::confirm_quit()
+    so D-Bus opens arriving during a quit prompt are not opened and immediately
+    killed; abort quit and open them cleanly instead.
+  * Defer non-native URI error dialogs when a modal is already active instead of
+    stacking a second modal on top.
+  * Invalidate the incremental long-line windowing fast path when edits touch the
+    windowed line so hidden-tag ranges never drift.
+  * Add loading_/find_scan_.active and post-nested-loop alive_ guards to
+    clipboard paste, primary middle-click paste, reopen_with_encoding(), and
+    Save/Save As modals.
+  * Ignore RFC 2483 '#' comment lines in the fallback text/uri-list drop parser.
+  * Match the SaveHint InfoBar reopen button label and action to the selected
+    encoding (UTF-8, UTF-16 LE, or UTF-16 BE).
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sat, 26 Dec 2026 22:24:09 -0600
+
 lunduke-edit (1.1.0-3) unstable; urgency=medium
 
   * Prevent 0-byte data loss on Save while view_parked_ is active: block save
