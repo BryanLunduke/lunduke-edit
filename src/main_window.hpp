@@ -135,7 +135,14 @@ private:
   void force_wrap_off();
   bool confirm_large_open(const std::string& path);
   bool clipboard_paste_allowed();
+  void handle_copy_clipboard(GtkTextView* view);
+  void handle_cut_clipboard(GtkTextView* view);
   void handle_paste_clipboard(GtkTextView* view);
+  static std::vector<Glib::ustring> parse_uri_list_fallback(const char* raw,
+                                                            int len);
+  std::string extract_logical_range(const Glib::RefPtr<Gsv::Buffer>& buf,
+                                    const Gtk::TextIter& start,
+                                    const Gtk::TextIter& end) const;
   bool read_clipboard_text(const Glib::RefPtr<Gtk::Clipboard>& clip,
                            Glib::ustring& out);
   void insert_pasted_text(const Glib::ustring& text);
@@ -631,6 +638,7 @@ private:
   bool syncing_long_line_{false};
   bool long_line_present_{false};
   int long_window_line_{-1};
+  bool long_window_dirty_{false};
   int long_window_begin_{0};
   int long_window_end_{0};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};

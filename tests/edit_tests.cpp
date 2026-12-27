@@ -8325,6 +8325,292 @@ struct EditChecks {
     std::cout << "hardening-110-3 end\n";
   }
 
+  static void test_hardening_110_4(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-4 start\n";
+
+    // C1: Copy and Cut on a windowed long line (4097..20000 chars) must
+    // preserve every character including text hidden by long_hidden_tag_.
+    {
+      const std::string long_path = dir + "/r3-c1-10k.txt";
+      std::string payload;
+      payload.reserve(10000);
+      for (int i = 0; i < 10000; ++i) {
+        payload.push_back(static_cast<char>('a' + (i % 26)));
+      }
+      write_bytes(long_path, payload);
+      expect(w.open_file(long_path), "C1: open 10000-byte single-line file");
+      w.buffer()->place_cursor(w.buffer()->begin());
+      flush_ui();
+      Gtk::TextIter end_check = w.buffer()->end();
+      end_check.backward_char();
+      expect(end_check.has_tag(w.long_hidden_tag_),
+             "C1: tail of 10000-char line is hidden by long_hidden_tag_");
+
+      // Ctrl+A, Copy via menu action.
+      w.on_select_all();
+      w.on_copy();
+      flush_ui();
+      auto clip = Gtk::Clipboard::get();
+      expect(clip->wait_for_text().raw() == payload,
+             "C1: on_copy() copies all 10000 bytes including hidden chars");
+
+      // Copy via GtkTextView copy-clipboard signal.
+      clip->set_text("");
+      g_signal_emit_by_name(w.text_view_.gobj(), "copy-clipboard");
+      flush_ui();
+      expect(clip->wait_for_text().raw() == payload,
+             "C1: copy-clipboard signal copies all 10000 bytes");
+
+      // Cut via GtkTextView cut-clipboard signal, then Paste back and Save.
+      clip->set_text("");
+      w.on_select_all();
+      g_signal_emit_by_name(w.text_view_.gobj(), "cut-clipboard");
+      flush_ui();
+      expect(clip->wait_for_text().raw() == payload,
+             "C1: cut-clipboard signal copies all 10000 bytes");
+      expect(w.buffer()->get_char_count() == 0,
+             "C1: cut-clipboard erases the entire 10000-char selection");
+      w.on_paste();
+      flush_ui();
+      expect(w.buffer()->get_text().raw() == payload,
+             "C1: paste after cut restores all 10000 bytes");
+      expect(w.save_to_path(long_path), "C1: save after cut+paste succeeds");
+      expect(read_bytes(long_path) == payload,
+             "C1: saved file on disk is exact 10000 bytes");
+      ::unlink(long_path.c_str());
+    }
+
+    // M1: Copy and Cut on a >20000-char line (virtual_breaks_ > 0) must not
+    // inject fake '\n' characters, while still keeping real newlines.
+    {
+      const std::string huge_path = dir + "/r3-m1-25k.txt";
+      const std::string huge_line(25000, 'q');
+      const std::string two_lines = huge_line + "\nsecond-line";
+      write_bytes(huge_path, two_lines);
+      expect(w.open_file(huge_path), "M1: open 25000-byte + second line file");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "M1: virtual_breaks_ active for 25k line");
+
+      auto clip = Gtk::Clipboard::get();
+      clip->set_text("");
+      w.on_select_all();
+      w.on_copy();
+      flush_ui();
+      const std::string copied = clip->wait_for_text().raw();
+      expect(copied == two_lines,
+             "M1: on_copy() strips all virtual breaks and keeps real newline");
+
+      // Cut just the first 25000-char logical line (everything before '\nsecond-line').
+      Gtk::TextIter cut_end = w.buffer()->end();
+      cut_end.backward_chars(12);  // "\nsecond-line"
+      w.buffer()->select_range(w.buffer()->begin(), cut_end);
+      clip->set_text("");
+      w.on_cut();
+      flush_ui();
+      expect(clip->wait_for_text().raw() == huge_line,
+             "M1: on_cut() copies exact 25000 bytes with 0 fake newlines");
+      ::unlink(huge_path.c_str());
+      w.clear_to_new_document();
+    }
+
+    // M3: Editing a windowed long line invalidates the incremental fast path
+    // so hidden tags never drift or leave stale islands.
+    {
+      const std::string line(10000, 'x');
+      w.buffer()->begin_not_undoable_action();
+      w.buffer()->set_text(line);
+      w.buffer()->end_not_undoable_action();
+      w.buffer()->place_cursor(w.buffer()->get_iter_at_offset(5000));
+      flush_ui();
+      expect(w.long_window_line_ == 0, "M3: long line window active on line 0");
+
+      // Insert 1000 chars at offset 5000, then move cursor slightly and verify
+      // no character inside [vis_begin, vis_end) has long_hidden_tag_ and
+      // characters outside [vis_begin, vis_end) remain properly hidden.
+      w.buffer()->insert(w.buffer()->get_iter_at_offset(5000),
+                         std::string(1000, 'y'));
+      w.buffer()->place_cursor(w.buffer()->get_iter_at_offset(5500));
+      flush_ui();
+      expect(!w.long_window_dirty_, "M3: sync_long_line_window clears dirty flag");
+      expect(w.long_window_begin_ > 0 &&
+                 w.buffer()->get_iter_at_offset(w.long_window_begin_ - 1)
+                     .has_tag(w.long_hidden_tag_),
+             "M3: character just before cursor window is hidden");
+      expect(w.buffer()->get_iter_at_offset(w.long_window_end_)
+                 .has_tag(w.long_hidden_tag_),
+             "M3: character at end of cursor window is hidden");
+      bool stale_inside = false;
+      for (int off = w.long_window_begin_; off < w.long_window_end_; off += 137) {
+        if (w.buffer()->get_iter_at_offset(off).has_tag(w.long_hidden_tag_)) {
+          stale_inside = true;
+          break;
+        }
+      }
+      expect(!stale_inside, "M3: no stale hidden-tag islands inside cursor window");
+
+      // Erase down below kLongLineWindow and ensure all hidden tags are cleared.
+      w.buffer()->erase(w.buffer()->get_iter_at_offset(100), w.buffer()->end());
+      flush_ui();
+      expect(w.long_window_line_ == -1,
+             "M3: shrinking below window clears long_window_line_");
+      bool any_hidden = false;
+      for (int off = 0; off < w.buffer()->get_char_count(); ++off) {
+        if (w.buffer()->get_iter_at_offset(off).has_tag(w.long_hidden_tag_)) {
+          any_hidden = true;
+          break;
+        }
+      }
+      expect(!any_hidden, "M3: no stale hidden tags remain after shrink");
+      w.clear_to_new_document();
+    }
+
+    // H1 + L1: open_dropped_uris(), handle_paste_clipboard(), and
+    // reopen_with_encoding() are blocked during loading_ / find_scan_.active.
+    {
+      const std::string drop_path = dir + "/r3-h1-drop.txt";
+      write_bytes(drop_path, "dropped-content\n");
+      w.clear_to_new_document();
+      w.buffer()->set_text("original");
+      w.buffer()->set_modified(false);
+      auto uri = Glib::filename_to_uri(drop_path);
+
+      w.loading_ = true;
+      w.open_dropped_uris({uri});
+      auto clip = Gtk::Clipboard::get();
+      clip->set_text("pasted-during-load");
+      g_signal_emit_by_name(w.text_view_.gobj(), "paste-clipboard");
+      w.loading_ = false;
+      expect(w.buffer()->get_text().raw() == "original",
+             "H1/L1: drop and paste ignored while loading_");
+
+      w.find_scan_.active = true;
+      w.open_dropped_uris({uri});
+      g_signal_emit_by_name(w.text_view_.gobj(), "paste-clipboard");
+      expect(!w.reopen_with_encoding("UTF-8"),
+             "L1: reopen_with_encoding blocked while find_scan_.active");
+      w.find_scan_.active = false;
+      expect(w.buffer()->get_text().raw() == "original",
+             "H1/L1: drop and paste ignored while find_scan_.active");
+      ::unlink(drop_path.c_str());
+    }
+
+    // H2: Deferred D-Bus opens arriving during confirm_quit() are not opened
+    // inside confirm_quit() and killed; instead quit aborts and opens them.
+    {
+      const std::string doc_b = dir + "/r3-h2-docb.txt";
+      write_bytes(doc_b, "docB survives quit\n");
+      w.clear_to_new_document();
+      w.buffer()->set_text("unsaved docA");
+      w.buffer()->set_modified(true);
+      w.dirty_ = true;
+
+      // Case 1: quit is cancelled while docB is deferred -> docB opens after.
+      g_setenv("LUNDUKE_EDIT_TEST_DISCARD", "cancel", TRUE);
+      app.defer_open(doc_b);
+      expect(!app.confirm_quit(), "H2: cancelled confirm_quit returns false");
+      flush_ui();
+      MainWindow* w_b = app.find_window_editing(doc_b);
+      expect(w_b != nullptr, "H2: deferred open drains after cancelled quit");
+      if (w_b) {
+        app.destroy_window_now(w_b);
+        flush_ui();
+      }
+
+      // Case 2: Don't Save during confirm_quit while docB is deferred ->
+      // confirm_quit aborts quit (returns false) and opens docB cleanly.
+      g_setenv("LUNDUKE_EDIT_TEST_DISCARD", "discard", TRUE);
+      app.defer_open(doc_b);
+      expect(!app.confirm_quit(),
+             "H2: confirm_quit aborts quit when deferred_opens_ is non-empty");
+      flush_ui();
+      w_b = app.find_window_editing(doc_b);
+      expect(w_b != nullptr && w_b->buffer()->get_text().raw() == "docB survives quit\n",
+             "H2: docB opened and survived instead of being killed by quit");
+      if (w_b) {
+        app.destroy_window_now(w_b);
+        flush_ui();
+      }
+      g_unsetenv("LUNDUKE_EDIT_TEST_DISCARD");
+      ::unlink(doc_b.c_str());
+      w.clear_to_new_document();
+    }
+
+    // M2: Non-native URI error is deferred while reentry_depth_ > 0 and
+    // drained once reentry_depth_ returns to 0.
+    {
+      app.push_reentry();
+      app.report_non_native({"http://example.com/remote.txt"});
+      expect(app.deferred_non_native_.size() == 1,
+             "M2: non-native URI queued while reentry_depth_ > 0");
+      app.pop_reentry();
+      expect(app.deferred_non_native_.empty(),
+             "M2: deferred non-native URI drained when reentry_depth_ == 0");
+    }
+
+    // L2: Fallback text/uri-list parser ignores RFC 2483 '#' comment lines.
+    {
+      const std::string l2_path = dir + "/r3-l2-uri.txt";
+      write_bytes(l2_path, "rfc2483 ok\n");
+      w.clear_to_new_document();
+      const std::string payload =
+          "# RFC 2483 comment\r\n" + Glib::filename_to_uri(l2_path) + "\r\n";
+      const auto parsed = MainWindow::parse_uri_list_fallback(
+          payload.data(), static_cast<int>(payload.size()));
+      expect(parsed.size() == 1 && parsed[0] == Glib::filename_to_uri(l2_path),
+             "L2: fallback text/uri-list parser ignores RFC 2483 '#' comments");
+      w.open_dropped_uris(parsed);
+      flush_ui();
+      expect(w.edits_path(l2_path) &&
+                 w.buffer()->get_text().raw() == "rfc2483 ok\n",
+             "L2: parsed URI list opens local file cleanly");
+      ::unlink(l2_path.c_str());
+      w.clear_to_new_document();
+    }
+
+    // C2: InfoKind::SaveHint InfoBar button matches selected encoding.
+    {
+      const bool pref_was = w.prefer_utf8_;
+      w.set_open_preference(true);
+      const std::string lat_path = dir + "/r3-c2-latin1.txt";
+      write_bytes(lat_path, "caf\xe9\n");
+      expect(w.open_file(lat_path), "C2: open Latin-1 fallback file");
+      expect(w.latin1_fallback_, "C2: latin1_fallback_ is true");
+
+      auto first_button_label = [&]() -> std::string {
+        if (auto* area = dynamic_cast<Gtk::Container*>(
+                w.info_bar_.get_action_area())) {
+          for (auto* child : area->get_children()) {
+            if (auto* btn = dynamic_cast<Gtk::Button*>(child)) {
+              return btn->get_label();
+            }
+          }
+        }
+        return {};
+      };
+
+      w.set_encoding("UTF-16LE");
+      expect(w.info_kind_ == MainWindow::InfoKind::SaveHint,
+             "C2: SaveHint shown for UTF-16LE");
+      expect(first_button_label() == "Reopen as UTF-16 _LE",
+             "C2: SaveHint button says Reopen as UTF-16 _LE");
+
+      w.set_encoding("UTF-16BE");
+      expect(first_button_label() == "Reopen as UTF-16 _BE",
+             "C2: SaveHint button says Reopen as UTF-16 _BE");
+
+      w.set_encoding("UTF-8");
+      expect(first_button_label() == "Reopen as _UTF-8",
+             "C2: SaveHint button says Reopen as _UTF-8");
+
+      ::unlink(lat_path.c_str());
+      w.set_open_preference(pref_was);
+      w.clear_to_new_document();
+    }
+
+    std::cout << "hardening-110-4 end\n";
+  }
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -8382,6 +8668,7 @@ struct EditChecks {
     test_round9(*w, dir);
     test_hardening_110_2(*app.get(), *w, dir);
     test_hardening_110_3(*app.get(), *w, dir);
+    test_hardening_110_4(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {

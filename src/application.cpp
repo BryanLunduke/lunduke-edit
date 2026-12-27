@@ -387,7 +387,18 @@ void Application::defer_open(const std::string& path) {
 }
 
 void Application::drain_deferred_opens() {
-  while (!deferred_opens_.empty() && reentry_depth_ == 0) {
+  if (destroying_ || quit_pending_ || confirming_quit_) {
+    return;
+  }
+  while ((!deferred_opens_.empty() || !deferred_non_native_.empty()) &&
+         reentry_depth_ == 0 && !destroying_ && !quit_pending_ &&
+         !confirming_quit_) {
+    if (!deferred_non_native_.empty()) {
+      std::vector<Glib::ustring> bad;
+      bad.swap(deferred_non_native_);
+      report_non_native(bad);
+      continue;
+    }
     std::vector<std::string> batch;
     batch.swap(deferred_opens_);
     open_files(batch);
@@ -406,7 +417,7 @@ void Application::open_files(const std::vector<std::string>& paths) {
   // A dialog or clipboard wait is already iterating the main context.
   // Opening now would set_text under that dialog. Hold the paths until
   // the nested loop returns.
-  if (reentry_depth_ > 0) {
+  if (reentry_depth_ > 0 || confirming_quit_ || quit_pending_) {
     deferred_opens_.insert(deferred_opens_.end(), paths.begin(), paths.end());
     return;
   }
@@ -457,6 +468,14 @@ void Application::open_files(const std::vector<std::string>& paths) {
 }
 
 void Application::report_non_native(const std::vector<Glib::ustring>& uris) {
+  if (uris.empty()) {
+    return;
+  }
+  if (reentry_depth_ > 0 || confirming_quit_ || quit_pending_) {
+    deferred_non_native_.insert(deferred_non_native_.end(), uris.begin(),
+                                uris.end());
+    return;
+  }
   if (test_mode()) {
     return;
   }
@@ -507,6 +526,14 @@ void Application::on_open(const Gio::Application::type_vec_files& files,
 }
 
 bool Application::confirm_quit() {
+  const bool was_confirming = confirming_quit_;
+  confirming_quit_ = true;
+  struct ResetConfirming {
+    bool& flag;
+    bool prev;
+    ~ResetConfirming() { flag = prev; }
+  } reset{confirming_quit_, was_confirming};
+
   std::vector<MainWindow*> mains;
   bool cancelled_any_load = false;
   for (auto* w : get_windows()) {
@@ -531,9 +558,22 @@ bool Application::confirm_quit() {
     }
     mw->present();
     if (!mw->confirm_discard_or_save()) {
+      confirming_quit_ = was_confirming;
+      if (!confirming_quit_ && reentry_depth_ == 0 && !quit_pending_ &&
+          !destroying_) {
+        drain_deferred_opens();
+      }
       return false;
     }
   }
+  confirming_quit_ = was_confirming;
+  if (!deferred_opens_.empty()) {
+    if (!confirming_quit_ && reentry_depth_ == 0 && !destroying_) {
+      drain_deferred_opens();
+    }
+    return false;
+  }
+  deferred_non_native_.clear();
   return true;
 }
 
