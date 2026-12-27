@@ -1,3 +1,32 @@
+lunduke-edit (1.1.0-5) unstable; urgency=medium
+
+  * Prevent heap-use-after-free crashes when closing the main window while
+    Print, Page Setup, Font, or Tab Width modal dialogs are open: reject
+    delete-event while a window modal is active, defer Application window
+    deletion while reentry_depth_ > 0, and add alive_ guards after modal
+    dialog returns.
+  * Serve X11 PRIMARY selection (GDK_SELECTION_PRIMARY) using
+    extract_logical_range() so highlighting and middle-click pasting windowed
+    long lines (4,097..20,000 chars) or >20,000-char lines preserves full text
+    without truncation or synthetic newlines.
+  * Override GtkTextView drag-data-get for text targets using
+    extract_logical_range() so dragging selected text out of long lines does
+    not truncate hidden text or inject synthetic newlines.
+  * Make Find, Replace, Replace All, and Match Entire Words virtual-break-aware
+    when virtual_breaks_ > 0 so matches straddling 1,000-byte 'v' virtual
+    breaks are found and replaced cleanly without corrupting source_lines_.
+  * Join 'v' virtual breaks during printing (next_print_end / on_begin_print)
+    so >20,000-char lines wrap continuously at page width instead of breaking
+    every ~1,000 bytes.
+  * Preserve virtual_breaks_ in DocGeneration across Replace All Undo/Redo
+    buffer swaps.
+  * Add alive_ guards after confirm_file_changed() and ReloadDisk modals in
+    save_to_path().
+  * Guard on_page_setup(), on_tab_width(), and on_font() against active
+    find_scan_ operations.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sat, 26 Dec 2026 23:34:13 -0600
+
 lunduke-edit (1.1.0-4) unstable; urgency=medium
 
   * Fix silent data loss on Copy/Cut of windowed long lines (4,097..20,000 chars)

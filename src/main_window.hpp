@@ -138,11 +138,30 @@ private:
   void handle_copy_clipboard(GtkTextView* view);
   void handle_cut_clipboard(GtkTextView* view);
   void handle_paste_clipboard(GtkTextView* view);
+  void handle_drag_data_get(GtkWidget* widget, GdkDragContext* context,
+                            GtkSelectionData* selection_data, guint info,
+                            guint time);
+  void sync_primary_selection();
+  void release_primary_clipboard();
+  void restore_primary_clipboard_for_view();
   static std::vector<Glib::ustring> parse_uri_list_fallback(const char* raw,
                                                             int len);
   std::string extract_logical_range(const Glib::RefPtr<Gsv::Buffer>& buf,
                                     const Gtk::TextIter& start,
                                     const Gtk::TextIter& end) const;
+  bool has_virtual_breaks(const Glib::RefPtr<Gsv::Buffer>& buf) const;
+  std::size_t count_virtual_breaks_in_source_lines() const;
+  bool search_with_virtual_breaks(const Glib::RefPtr<Gsv::Buffer>& buf,
+                                  const Gtk::TextIter& from,
+                                  const Gtk::TextIter& limit,
+                                  const Glib::ustring& needle,
+                                  bool case_sensitive, bool backward,
+                                  Gtk::TextIter& match_start,
+                                  Gtk::TextIter& match_end) const;
+  std::vector<char> compute_replaced_kinds(
+      const Glib::RefPtr<Gsv::Buffer>& buf,
+      const std::vector<std::pair<int, int>>& hits,
+      const Glib::ustring& repl) const;
   bool read_clipboard_text(const Glib::RefPtr<Gtk::Clipboard>& clip,
                            Glib::ustring& out);
   void insert_pasted_text(const Glib::ustring& text);
@@ -163,7 +182,10 @@ private:
   bool buffer_has_long_line();
   void note_line_length(int chars_in_line);
   void sync_long_line_window();
-  bool apply_bulk_replace(int start_off, int end_off, const Glib::ustring& neu);
+  bool apply_bulk_replace(int start_off, int end_off, const Glib::ustring& neu,
+                          const std::vector<char>* explicit_kinds = nullptr);
+  template <typename Dialog>
+  int run_window_modal(Dialog& dlg);
   enum class DiskChangeChoice { Cancel, Replace, Reload };
   DiskChangeChoice confirm_file_changed(const std::string& path);
   // Same path opened again. Re-reads when the inode or mtime changed.
@@ -488,6 +510,7 @@ private:
     std::size_t newline_count{0};
     bool had_lines{false};
     bool long_line{false};
+    std::size_t virtual_breaks{0};
     std::vector<char> kinds;
     std::vector<std::vector<char>> ending_undo;
     std::vector<std::vector<char>> ending_redo;
@@ -642,6 +665,12 @@ private:
   int long_window_begin_{0};
   int long_window_end_{0};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  int modal_depth_{0};
+  struct PrimaryOwner {
+    MainWindow* window{nullptr};
+  };
+  PrimaryOwner* primary_owner_{nullptr};
+  Glib::RefPtr<Gsv::Buffer> primary_detached_buf_;
   std::uint64_t buffer_generation_{0};
   std::uint64_t find_match_seq_{0};
   std::shared_ptr<LoadState> load_;

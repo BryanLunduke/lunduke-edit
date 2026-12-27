@@ -79,6 +79,8 @@ private:
 
   MainWindow* create_window();
   void on_window_hidden(MainWindow* window);
+  void schedule_window_delete(MainWindow* window);
+  void flush_deferred_deletes();
   void destroy_window_now(MainWindow* window);
   void open_files(const std::vector<std::string>& paths);
   void drain_deferred_opens();
@@ -90,6 +92,7 @@ private:
   MainWindow* focused_{nullptr};
   std::unordered_set<MainWindow*> live_;
   std::unordered_map<MainWindow*, sigc::connection> pending_delete_;
+  std::unordered_set<MainWindow*> deferred_deletes_;
   bool destroying_{false};
   bool quit_pending_{false};
   bool confirming_quit_{false};
