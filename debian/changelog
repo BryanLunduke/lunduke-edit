@@ -1,3 +1,22 @@
+lunduke-edit (1.1.0-7) unstable; urgency=medium
+
+  * Recompute virtual_breaks_ from the restored 'v' entries in
+    apply_ending_kinds() so Undo/Redo after erasing display breaks on very
+    long lines keeps Clipboard, Gutter, Status Bar, Find, and Print correct
+    and never writes synthetic newlines to disk; redraw the gutter after
+    undo/redo.
+  * Track saved_bom_ alongside saved_encoding_ so switching Save with
+    Encoding from UTF-8 to UTF-16 and back to UTF-8 no longer adds a UTF-8
+    BOM to a file that had none.
+  * Clear bom_ when saving as ISO-8859-1 and when switching to a non-saved
+    UTF-8 or ISO-8859-1 encoding, so a UTF-8 BOM is not re-added after a
+    Latin-1 save.
+  * Leave Application::open_files() through pop_reentry() so windows hidden
+    during the open are freed and deferred quits resume.
+  * Add test_hardening_110_7 regression tests.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sun, 27 Dec 2026 10:00:20 -0600
+
 lunduke-edit (1.1.0-6) unstable; urgency=medium
 
   * Intercept intra-window GTK_TEXT_BUFFER_CONTENTS drag-and-drop when virtual

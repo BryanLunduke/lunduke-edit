@@ -461,7 +461,7 @@ void Application::open_files(const std::vector<std::string>& paths) {
     return;
   }
 
-  ++reentry_depth_;
+  push_reentry();
 
   std::size_t index = 0;
   if (MainWindow* existing = find_window_editing(paths[0])) {
@@ -500,10 +500,9 @@ void Application::open_files(const std::vector<std::string>& paths) {
     }
   }
 
-  --reentry_depth_;
-  if (reentry_depth_ == 0) {
-    drain_deferred_opens();
-  }
+  // pop_reentry() also flushes windows hidden during the open and resumes
+  // a quit that was deferred while it ran.
+  pop_reentry();
 }
 
 void Application::report_non_native(const std::vector<Glib::ustring>& uris) {

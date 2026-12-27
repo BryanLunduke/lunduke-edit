@@ -9084,6 +9084,212 @@ struct EditChecks {
 
 
 
+  static void test_hardening_110_7(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-7 start\n";
+    // Earlier tests may leave the Open preference on Latin-1; these
+    // checks need plain auto/UTF-8 detection.
+    const bool pref_was_110_7 = w.prefer_utf8_;
+    w.set_open_preference(true);
+
+    // C1: Undo after erasing 'v' virtual display breaks must restore
+    // virtual_breaks_, keep logical gutter/status, copy without fake
+    // newlines, and save without fake newlines across two edits.
+    {
+      const std::string pC1 = dir + "/r6-c1-undo-vbreaks.txt";
+      const std::string payload(25000, 'A');
+      write_bytes(pC1, payload);
+      expect(w.open_file(pC1), "C1: open 25,000-byte single-line file");
+      flush_ui();
+      const std::size_t vb = w.virtual_breaks_;
+      expect(vb > 0, "C1: virtual_breaks_ active on load");
+
+      w.on_select_all();
+      w.buffer()->erase_selection(true, true);
+      flush_ui();
+      expect(w.buffer()->get_char_count() == 0, "C1: select-all delete empties buffer");
+      expect(w.virtual_breaks_ == 0, "C1: erasing the 'v' breaks drops virtual_breaks_");
+      w.on_undo();
+      flush_ui();
+      expect(w.buffer()->get_char_count() == 25000 + static_cast<int>(vb),
+             "C1: undo restores the text and its display breaks");
+      expect(w.virtual_breaks_ == vb,
+             "C1: undo restores virtual_breaks_ from the restored 'v' kinds");
+      expect(w.logical_line_count() == 1, "C1: logical line count is 1 after undo");
+      w.buffer()->place_cursor(w.buffer()->begin());
+      w.update_cursor_status();
+      expect(w.status_pos_.get_text() == "Ln 1, Col 1",
+             "C1: status bar shows Ln 1, Col 1 after undo");
+      flush_ui();
+      if (w.gutter_) {
+        for (int n : w.gutter_->visible_line_numbers()) {
+          expect(n == 1, "C1: gutter numbers only logical line 1 after undo");
+        }
+      }
+
+      // Redo drops the breaks again; undo brings them back.
+      w.on_redo();
+      flush_ui();
+      expect(w.buffer()->get_char_count() == 0 && w.virtual_breaks_ == 0,
+             "C1: redo re-erases and virtual_breaks_ is 0");
+      w.on_undo();
+      flush_ui();
+      expect(w.virtual_breaks_ == vb, "C1: second undo restores virtual_breaks_");
+
+      w.on_select_all();
+      w.on_copy();
+      flush_ui();
+      const std::string copied = Gtk::Clipboard::get()->wait_for_text().raw();
+      expect(copied == payload, "C1: copy after undo is 25,000 bytes with 0 newlines");
+
+      auto end = w.buffer()->end();
+      w.buffer()->insert(end, "Z");
+      flush_ui();
+      expect(w.save_to_path(pC1), "C1: save 1 after undo and edit");
+      std::string saved = read_bytes(pC1);
+      expect(saved.size() == 25001 && saved.find('\n') == std::string::npos,
+             "C1: save 1 writes 25,001 bytes with 0 newlines");
+      end = w.buffer()->end();
+      w.buffer()->insert(end, "Y");
+      flush_ui();
+      expect(w.save_to_path(pC1), "C1: save 2 after second edit");
+      saved = read_bytes(pC1);
+      expect(saved.size() == 25002 && saved.find('\n') == std::string::npos,
+             "C1: save 2 writes 25,002 bytes with 0 permanent fake newlines");
+      ::unlink(pC1.c_str());
+    }
+
+    // M1: non-BOM UTF-8 -> UTF-16 LE -> UTF-8 keeps bom_ false and saves
+    // without a UTF-8 BOM.
+    {
+      const std::string pM1 = dir + "/r6-m1-nobom.txt";
+      write_bytes(pM1, "Hello world\n");
+      expect(w.open_file(pM1), "M1: open 12-byte non-BOM UTF-8 file");
+      flush_ui();
+      expect(w.encoding_ == "UTF-8" && !w.bom_, "M1: loaded as UTF-8 without BOM");
+      w.set_encoding("UTF-16LE");
+      expect(w.bom_, "M1: switching to UTF-16 LE adds a BOM");
+      w.set_encoding("UTF-8");
+      expect(!w.bom_, "M1: switching back to UTF-8 restores bom_ == false");
+      expect(w.status_enc_.get_text() == "UTF-8", "M1: status bar shows UTF-8, not UTF-8 BOM");
+      expect(w.cached_save_bytes() == 12, "M1: cached size stays 12 bytes");
+      expect(!w.dirty_, "M1: round trip back to UTF-8 leaves the document clean");
+      w.set_encoding("UTF-16BE");
+      w.set_encoding("UTF-8");
+      expect(!w.bom_, "M1: UTF-16 BE round trip also keeps bom_ == false");
+      w.buffer()->insert(w.buffer()->begin(), "!");
+      flush_ui();
+      expect(w.save_to_path(pM1), "M1: save after edit");
+      const std::string saved = read_bytes(pM1);
+      expect(saved == "!Hello world\n", "M1: saved 13 bytes without EF BB BF");
+      ::unlink(pM1.c_str());
+
+      // A UTF-8 BOM file keeps its BOM across the same round trip.
+      const std::string pB = dir + "/r6-m1-withbom.txt";
+      write_bytes(pB, "\xEF\xBB\xBF" "Hello\n");
+      expect(w.open_file(pB), "M1b: open UTF-8 BOM file");
+      flush_ui();
+      w.set_encoding("UTF-16LE");
+      w.set_encoding("UTF-8");
+      expect(w.bom_, "M1b: UTF-8 BOM file keeps bom_ after UTF-16 round trip");
+      w.buffer()->insert(w.buffer()->begin(), "!");
+      flush_ui();
+      expect(w.save_to_path(pB), "M1b: save UTF-8 BOM file");
+      expect(read_bytes(pB) == "\xEF\xBB\xBF" "!Hello\n",
+             "M1b: saved bytes keep the UTF-8 BOM");
+      ::unlink(pB.c_str());
+
+      // A UTF-16 LE file without a BOM keeps no BOM across UTF-8 round trip.
+      const std::string pN = dir + "/r6-m1-utf16nobom.txt";
+      write_bytes(pN, std::string("H\0i\0\n\0", 6));
+      expect(w.open_file(pN), "M1c: open UTF-16 LE file without BOM");
+      flush_ui();
+      expect(w.encoding_ == "UTF-16LE" && !w.bom_, "M1c: detected UTF-16 LE without BOM");
+      w.set_encoding("UTF-8");
+      w.set_encoding("UTF-16LE");
+      expect(!w.bom_, "M1c: returning to saved UTF-16 LE restores no BOM");
+      ::unlink(pN.c_str());
+    }
+
+    // M2: UTF-8 BOM -> ISO-8859-1 save -> UTF-8 save keeps bom_ false.
+    {
+      const std::string pM2 = dir + "/r6-m2-bom-latin1.txt";
+      write_bytes(pM2, "\xEF\xBB\xBF" "Hello\n");
+      expect(w.open_file(pM2), "M2: open 9-byte UTF-8 BOM file");
+      flush_ui();
+      expect(w.bom_, "M2: UTF-8 BOM detected");
+      w.set_encoding("ISO-8859-1");
+      expect(!w.bom_, "M2: switching to ISO-8859-1 clears bom_");
+      expect(w.save_to_path(pM2), "M2: save as ISO-8859-1");
+      expect(read_bytes(pM2) == "Hello\n", "M2: ISO-8859-1 save writes 6 bytes");
+      expect(!w.bom_ && !w.saved_bom_, "M2: ISO-8859-1 save records no BOM");
+      w.set_encoding("UTF-8");
+      expect(!w.bom_, "M2: switching to UTF-8 after ISO-8859-1 save keeps bom_ false");
+      expect(w.status_enc_.get_text() == "UTF-8", "M2: status bar shows UTF-8");
+      expect(w.save_to_path(pM2), "M2: save as UTF-8");
+      expect(read_bytes(pM2) == "Hello\n", "M2: UTF-8 save writes 6 bytes without EF BB BF");
+      ::unlink(pM2.c_str());
+
+      // Without saving, returning from ISO-8859-1 to the saved UTF-8 BOM
+      // encoding restores the BOM.
+      const std::string pR = dir + "/r6-m2-return.txt";
+      write_bytes(pR, "\xEF\xBB\xBF" "Hello\n");
+      expect(w.open_file(pR), "M2b: open UTF-8 BOM file");
+      flush_ui();
+      w.set_encoding("ISO-8859-1");
+      w.set_encoding("UTF-8");
+      expect(w.bom_, "M2b: returning to saved UTF-8 BOM encoding restores bom_");
+      ::unlink(pR.c_str());
+    }
+
+    // L1: open_files() leaves reentry through pop_reentry(), so a window
+    // hidden while it ran is flushed from deferred_deletes_.
+    {
+      auto* blank = app.create_window();
+      blank->present();
+      flush_ui();
+      app.note_window_focus(blank);
+      auto* tmp = app.create_window();
+      tmp->present();
+      flush_ui();
+      app.note_window_focus(blank);
+      const std::string big = dir + "/r6-l1-big.txt";
+      write_bytes(big, std::string(20, 'Q'));
+      g_setenv("LUNDUKE_EDIT_TEST_MAX_OPEN", "8", TRUE);
+      g_setenv("LUNDUKE_EDIT_TEST_LARGE", "1", TRUE);
+      bool hid = false;
+      MainWindow::test_during_large_confirm_ = [&app, tmp, &hid](MainWindow*) {
+        hid = true;
+        tmp->hide();
+        expect(app.deferred_deletes_.count(tmp) == 1,
+               "L1: window hidden during open_files is queued in deferred_deletes_");
+      };
+      app.open_files({big});
+      MainWindow::test_during_large_confirm_ = nullptr;
+      g_unsetenv("LUNDUKE_EDIT_TEST_LARGE");
+      g_unsetenv("LUNDUKE_EDIT_TEST_MAX_OPEN");
+      flush_ui();
+      expect(hid, "L1: large-file confirm hook ran inside open_files");
+      expect(app.deferred_deletes_.count(tmp) == 0,
+             "L1: open_files flushes deferred_deletes_ via pop_reentry()");
+      expect(app.live_.count(tmp) == 0,
+             "L1: window hidden during open_files is freed afterwards");
+      expect(app.reentry_depth_ == 0, "L1: reentry_depth_ back to 0");
+      expect(blank->file_path_ == big, "L1: open_files still opened the file");
+      ::unlink(big.c_str());
+      if (app.live_.count(blank) != 0 && blank != &w) {
+        blank->hide();
+        flush_ui();
+      }
+    }
+
+    w.set_open_preference(pref_was_110_7);
+    w.clear_to_new_document();
+    flush_ui();
+    std::cout << "hardening-110-7 end\n";
+  }
+
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -9144,6 +9350,7 @@ struct EditChecks {
     test_hardening_110_4(*app.get(), *w, dir);
     test_hardening_110_5(*app.get(), *w, dir);
     test_hardening_110_6(*app.get(), *w, dir);
+    test_hardening_110_7(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {

@@ -3651,6 +3651,7 @@ bool MainWindow::commit_loaded_text(const std::shared_ptr<LoadState>& state) {
     seeding_ = false;
     long_line_present_ = state->long_line;
     bom_ = state->bom;
+    saved_bom_ = bom_;
     latin1_fallback_ = state->latin1_fallback;
     invalid_utf8_offset_ = state->invalid_offset;
     virtual_breaks_ = state->virtual_breaks;
@@ -4600,7 +4601,12 @@ bool MainWindow::save_to_path(const std::string& path) {
     return false;
   }
   file_path_ = path;
+  if (encoding_ == "ISO-8859-1") {
+    // Latin-1 has no byte order mark.
+    bom_ = false;
+  }
   saved_encoding_ = encoding_;
+  saved_bom_ = bom_;
   encoding_dirty_ = false;
   saved_newline_style_ = newline_style_;
   loaded_bytes_ = out_bytes;
@@ -4901,6 +4907,11 @@ void MainWindow::finish_history_step() {
   refresh_dirty_from_buffer();
   update_undo_redo_sensitivity();
   update_status();
+  // Undo/redo can bring back or drop 'v' display breaks, which changes
+  // which rows the gutter numbers.
+  if (gutter_) {
+    gutter_->queue_draw();
+  }
 }
 
 void MainWindow::swap_generations(std::vector<DocGeneration>& from,
@@ -5716,13 +5727,17 @@ void MainWindow::set_encoding(const std::string& encoding) {
     update_status();
     return;
   }
-  const std::string before = encoding_;
   encoding_ = encoding;
-  if (is_utf16(encoding_) && !is_utf16(before)) {
+  if (encoding_ == saved_encoding_) {
+    // Back on the encoding that was loaded or last saved: the BOM state
+    // goes back to what that encoding had on disk.
+    bom_ = saved_bom_;
+  } else if (is_utf16(encoding_)) {
     // New UTF-16 files get a BOM, as Windows Notepad writes them.
-    bom_ = is_utf16(saved_encoding_) ? bom_ : true;
-  } else if (!is_utf16(encoding_) && is_utf16(before)) {
-    bom_ = (encoding_ == saved_encoding_) ? bom_ : false;
+    bom_ = true;
+  } else {
+    // A different UTF-8 or ISO-8859-1 encoding starts without a BOM.
+    bom_ = false;
   }
   if (!seeding_) {
     encoding_dirty_ = (encoding_ != saved_encoding_);
@@ -5836,6 +5851,7 @@ void MainWindow::on_info_response(int response) {
 
 void MainWindow::reset_document_extras() {
   bom_ = false;
+  saved_bom_ = false;
   latin1_fallback_ = false;
   invalid_utf8_offset_ = -1;
   virtual_breaks_ = 0;
@@ -5958,6 +5974,9 @@ void MainWindow::apply_ending_kinds(const std::vector<char>& kinds) {
   for (std::size_t i = 0; i < kinds.size(); ++i) {
     source_lines_[i].kind = kinds[i];
   }
+  // Undo/redo can restore 'v' display breaks that an erase removed and
+  // counted down, so the count must follow the restored kinds.
+  virtual_breaks_ = count_virtual_breaks_in_source_lines();
 }
 
 void MainWindow::snapshot_endings() {
