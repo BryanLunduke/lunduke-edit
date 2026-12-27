@@ -587,6 +587,8 @@ private:
   std::string reopen_forced_;
   // UTF-16 documents: write a byte order mark on save.
   bool bom_{false};
+  // BOM state that matches the bytes last loaded or successfully saved.
+  bool saved_bom_{false};
   // Opened as Latin-1 because the bytes were not valid UTF-8.
   bool latin1_fallback_{false};
   long long invalid_utf8_offset_{-1};
