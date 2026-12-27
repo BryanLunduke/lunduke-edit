@@ -1,3 +1,20 @@
+lunduke-edit (1.1.0-8) unstable; urgency=medium
+
+  * Keep the per-line ending undo/redo stacks aligned with GtkSourceView's
+    undo steps when consecutive typing or Backspace/Delete presses are
+    coalesced into one undo step, so Undo after erasing a very long line
+    or part of a mixed line-ending file and typing no longer drops the
+    display breaks or original line endings and never writes synthetic
+    newlines or changed line endings to disk.
+  * Give Replace in the "This file changed on disk." dialog its own
+    Re_place mnemonic so Alt+R activates Reload.
+  * Clear the Latin-1 fallback state and dismiss the Latin-1 InfoBar after
+    a successful save, so switching encoding afterwards shows no stale
+    Latin-1 hint.
+  * Add test_hardening_110_8 regression tests.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Sun, 27 Dec 2026 11:42:25 -0600
+
 lunduke-edit (1.1.0-7) unstable; urgency=medium
 
   * Recompute virtual_breaks_ from the restored 'v' entries in

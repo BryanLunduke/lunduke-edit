@@ -9290,6 +9290,313 @@ struct EditChecks {
   }
 
 
+
+  static void type_chars_separately(MainWindow& w, const std::string& text) {
+    auto buf = w.buffer();
+    for (char c : text) {
+      buf->begin_user_action();
+      buf->insert(buf->get_iter_at_mark(buf->get_insert()), Glib::ustring(1, c));
+      buf->end_user_action();
+    }
+  }
+
+  static void press_backspace_separately(MainWindow& w, int count) {
+    auto buf = w.buffer();
+    for (int i = 0; i < count; ++i) {
+      auto cur = buf->get_iter_at_mark(buf->get_insert());
+      if (cur.is_start()) {
+        break;
+      }
+      auto prev = cur;
+      prev.backward_char();
+      buf->begin_user_action();
+      buf->erase(prev, cur);
+      buf->end_user_action();
+    }
+  }
+
+  static void test_hardening_110_8(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    (void)app;
+    std::cout << "hardening-110-8 start\n";
+    const bool pref_was_110_8 = w.prefer_utf8_;
+    w.set_open_preference(true);
+
+    auto copied_all = [&]() {
+      w.on_select_all();
+      w.on_copy();
+      flush_ui();
+      return Gtk::Clipboard::get()->wait_for_text().raw();
+    };
+
+    // C1 (1A): Ctrl+A, BackSpace, type "ab" as two coalesced keystrokes,
+    // Ctrl+Z twice on a 25,000-byte single-line file.
+    {
+      const std::string p = dir + "/r7-c1-vbreaks.txt";
+      const std::string payload(25000, 'A');
+      write_bytes(p, payload);
+      expect(w.open_file(p), "C1A: open 25,000-byte single-line file");
+      flush_ui();
+      const std::size_t vb = w.virtual_breaks_;
+      expect(vb > 0, "C1A: virtual_breaks_ active on load");
+      auto buf = w.buffer();
+      w.on_select_all();
+      buf->begin_user_action();
+      buf->erase_selection(true, true);
+      buf->end_user_action();
+      flush_ui();
+      type_chars_separately(w, "ab");
+      flush_ui();
+      expect(buf->get_text() == "ab", "C1A: typed ab");
+      w.on_undo();
+      flush_ui();
+      expect(buf->get_char_count() == 0, "C1A: first undo removes coalesced ab");
+      w.on_undo();
+      flush_ui();
+      expect(buf->get_char_count() == 25000 + static_cast<int>(vb),
+             "C1A: second undo restores text and display breaks");
+      expect(w.virtual_breaks_ == vb, "C1A: virtual_breaks_ restored");
+      expect(!w.source_lines_.empty(), "C1A: per-line ending record kept");
+      expect(w.logical_line_count() == 1, "C1A: logical line count is 1");
+      expect(copied_all() == payload, "C1A: copy is 25,000 bytes with 0 newlines");
+      // Redo forward and undo back again.
+      w.on_redo();
+      flush_ui();
+      expect(buf->get_char_count() == 0, "C1A: redo re-erases");
+      w.on_redo();
+      flush_ui();
+      expect(buf->get_text() == "ab", "C1A: redo restores coalesced ab");
+      w.on_undo();
+      w.on_undo();
+      flush_ui();
+      expect(w.virtual_breaks_ == vb && copied_all() == payload,
+             "C1A: undo after redo keeps 25,000 bytes and 0 newlines");
+      buf->place_cursor(buf->begin());
+      buf->begin_user_action();
+      buf->insert_at_cursor("X");
+      buf->end_user_action();
+      flush_ui();
+      expect(w.save_to_path(p), "C1A: save after undo and edit");
+      const std::string saved = read_bytes(p);
+      expect(saved.size() == 25001 && saved.find('\n') == std::string::npos,
+             "C1A: saved 25,001 bytes with 0 permanent fake newlines");
+      ::unlink(p.c_str());
+    }
+
+    // C1 (1B): Shift+Down, BackSpace, type "ab", Ctrl+Z twice, Ctrl+End,
+    // 'Z', Ctrl+S on mixed CRLF/LF.
+    {
+      const std::string p = dir + "/r7-c1-mixed.txt";
+      write_bytes(p, "line1\r\nline2\nline3\r\n");
+      expect(w.open_file(p), "C1B: open mixed CRLF/LF file");
+      flush_ui();
+      auto buf = w.buffer();
+      buf->place_cursor(buf->begin());
+      buf->move_mark(buf->get_selection_bound(), buf->get_iter_at_line(1));
+      buf->begin_user_action();
+      buf->erase_selection(true, true);
+      buf->end_user_action();
+      flush_ui();
+      type_chars_separately(w, "ab");
+      flush_ui();
+      w.on_undo();
+      w.on_undo();
+      flush_ui();
+      expect(buf->get_text() == "line1\nline2\nline3\n", "C1B: undo restores text");
+      expect(w.source_lines_.size() >= 3 && w.source_lines_[0].kind == 'c' &&
+                 w.source_lines_[1].kind == 'n' && w.source_lines_[2].kind == 'c',
+             "C1B: undo restores mixed CRLF/LF/CRLF kinds");
+      buf->place_cursor(buf->end());
+      buf->begin_user_action();
+      buf->insert_at_cursor("Z");
+      buf->end_user_action();
+      flush_ui();
+      expect(w.save_to_path(p), "C1B: save");
+      expect(read_bytes(p) == "line1\r\nline2\nline3\r\nZ",
+             "C1B: saved bytes keep line2 LF");
+
+      // Same file with CR endings mixed in, longer coalesced runs, and
+      // coalesced Backspaces.
+      write_bytes(p, "one\rtwo\nthree\r\nfour\r");
+      expect(w.open_file(p), "C1B: open mixed CR/LF/CRLF file");
+      flush_ui();
+      buf = w.buffer();
+      buf->select_range(buf->begin(), buf->end());
+      buf->begin_user_action();
+      buf->erase_selection(true, true);
+      buf->end_user_action();
+      type_chars_separately(w, "hello world");
+      press_backspace_separately(w, 3);
+      flush_ui();
+      expect(buf->get_text() == "hello wo", "C1B: typed and backspaced");
+      int guard = 0;
+      while (buf->can_undo() && guard++ < 50) {
+        w.on_undo();
+      }
+      flush_ui();
+      expect(buf->get_text() == "one\ntwo\nthree\nfour\n", "C1B: undo all restores text");
+      guard = 0;
+      while (buf->can_redo() && guard++ < 50) {
+        w.on_redo();
+      }
+      flush_ui();
+      expect(buf->get_text() == "hello wo", "C1B: redo all restores edits");
+      guard = 0;
+      while (buf->can_undo() && guard++ < 50) {
+        w.on_undo();
+      }
+      flush_ui();
+      expect(w.save_to_path(p), "C1B: save after undo all");
+      expect(read_bytes(p) == "one\rtwo\nthree\r\nfour\r",
+             "C1B: saved bytes keep mixed CR/LF/CRLF endings");
+      ::unlink(p.c_str());
+    }
+
+    // C1: type "abc", Enter, type "def", BackSpace x6, undo all, redo all.
+    {
+      const std::string p = dir + "/r7-c1-newline.txt";
+      write_bytes(p, "line1\r\nline2\nline3\r\n");
+      expect(w.open_file(p), "C1C: open mixed file");
+      flush_ui();
+      auto buf = w.buffer();
+      buf->place_cursor(buf->end());
+      type_chars_separately(w, "abc");
+      buf->begin_user_action();
+      buf->insert_at_cursor("\n");
+      buf->end_user_action();
+      type_chars_separately(w, "def");
+      press_backspace_separately(w, 6);
+      flush_ui();
+      expect(buf->get_text() == "line1\nline2\nline3\na", "C1C: edits applied");
+      int guard = 0;
+      while (buf->can_undo() && guard++ < 50) {
+        w.on_undo();
+      }
+      flush_ui();
+      expect(buf->get_text() == "line1\nline2\nline3\n", "C1C: undo all restores text");
+      expect(!w.source_lines_.empty(), "C1C: ending record kept after undo all");
+      guard = 0;
+      while (buf->can_redo() && guard++ < 50) {
+        w.on_redo();
+      }
+      flush_ui();
+      expect(buf->get_text() == "line1\nline2\nline3\na", "C1C: redo all restores edits");
+      guard = 0;
+      while (buf->can_undo() && guard++ < 50) {
+        w.on_undo();
+      }
+      flush_ui();
+      expect(w.save_to_path(p), "C1C: save after undo all");
+      expect(read_bytes(p) == "line1\r\nline2\nline3\r\n",
+             "C1C: saved bytes keep mixed endings after undo all");
+      ::unlink(p.c_str());
+    }
+
+    // L1: confirm_file_changed() gives Reload and Replace distinct mnemonics.
+    {
+      const std::string p = dir + "/r7-l1-changed.txt";
+      write_bytes(p, "original\n");
+      expect(w.open_file(p), "L1: open file");
+      flush_ui();
+      w.buffer()->insert(w.buffer()->begin(), "edit ");
+      flush_ui();
+      write_bytes(p, "external change\n");
+      struct stat st {};
+      ::stat(p.c_str(), &st);
+      // Make sure the mtime differs from the recorded one.
+      struct timespec times[2] = {st.st_mtim, st.st_mtim};
+      times[1].tv_sec += 5;
+      ::utimensat(AT_FDCWD, p.c_str(), times, 0);
+      std::vector<std::string> labels;
+      bool seen = false;
+      auto poll = Glib::signal_timeout().connect([&]() {
+        GList* l = gtk_window_list_toplevels();
+        for (GList* it = l; it != nullptr; it = it->next) {
+          GtkWidget* top = GTK_WIDGET(it->data);
+          if (!GTK_IS_DIALOG(top) || !gtk_widget_get_visible(top)) {
+            continue;
+          }
+          std::vector<std::string> found;
+          std::function<void(GtkWidget*)> walk = [&](GtkWidget* wdg) {
+            if (GTK_IS_BUTTON(wdg)) {
+              const char* lab = gtk_button_get_label(GTK_BUTTON(wdg));
+              found.push_back(lab ? lab : "");
+              return;
+            }
+            if (GTK_IS_CONTAINER(wdg)) {
+              GList* kids = gtk_container_get_children(GTK_CONTAINER(wdg));
+              for (GList* k = kids; k != nullptr; k = k->next) {
+                walk(GTK_WIDGET(k->data));
+              }
+              g_list_free(kids);
+            }
+          };
+          walk(top);
+          bool reload = false;
+          for (const auto& f : found) {
+            reload = reload || f == "_Reload";
+          }
+          if (reload) {
+            labels = found;
+            seen = true;
+            gtk_dialog_response(GTK_DIALOG(top), GTK_RESPONSE_CANCEL);
+          }
+        }
+        g_list_free(l);
+        return !seen;
+      }, 50);
+      g_unsetenv("LUNDUKE_EDIT_TEST");
+      const bool saved_ok = w.save_to_path(p);
+      g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
+      poll.disconnect();
+      flush_ui();
+      expect(seen, "L1: This file changed on disk dialog appeared");
+      expect(!saved_ok, "L1: cancel leaves the file unsaved");
+      bool has_reload = false;
+      bool has_replace = false;
+      for (const auto& f : labels) {
+        std::cout << "L1 button: " << f << "\n";
+        has_reload = has_reload || f == "_Reload";
+        has_replace = has_replace || f == "Re_place";
+        expect(f != "_Replace", "L1: Replace no longer uses the _R mnemonic");
+      }
+      expect(has_reload && has_replace,
+             "L1: dialog has _Reload and Re_place with distinct mnemonics");
+      expect(read_bytes(p) == "external change\n", "L1: disk file untouched");
+      ::unlink(p.c_str());
+    }
+
+    // L2: saving a Latin-1 fallback file as UTF-8 clears latin1_fallback_
+    // and the stale InfoBar, so switching to UTF-16 LE shows no Latin-1 hint.
+    {
+      const std::string p = dir + "/r7-l2-latin1.txt";
+      write_bytes(p, "caf\xe9\n");
+      expect(w.open_file(p), "L2: open invalid UTF-8 file");
+      flush_ui();
+      expect(w.encoding_ == "ISO-8859-1" && w.latin1_fallback_,
+             "L2: opened via Latin-1 fallback");
+      w.set_encoding("UTF-8");
+      flush_ui();
+      expect(w.save_to_path(p), "L2: save as UTF-8");
+      expect(read_bytes(p) == "caf\xc3\xa9\n", "L2: saved bytes are UTF-8");
+      expect(!w.latin1_fallback_, "L2: save clears latin1_fallback_");
+      expect(w.info_kind_ != MainWindow::InfoKind::InvalidUtf8 &&
+                 w.info_kind_ != MainWindow::InfoKind::SaveHint,
+             "L2: save dismisses the Latin-1 InfoBar");
+      w.set_encoding("UTF-16LE");
+      flush_ui();
+      expect(w.info_kind_ != MainWindow::InfoKind::SaveHint &&
+                 !w.info_bar_.get_visible(),
+             "L2: switching to UTF-16 LE shows no stale Latin-1 hint");
+      ::unlink(p.c_str());
+    }
+
+    w.set_open_preference(pref_was_110_8);
+    w.clear_to_new_document();
+    flush_ui();
+    std::cout << "hardening-110-8 end\n";
+  }
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -9351,6 +9658,7 @@ struct EditChecks {
     test_hardening_110_5(*app.get(), *w, dir);
     test_hardening_110_6(*app.get(), *w, dir);
     test_hardening_110_7(*app.get(), *w, dir);
+    test_hardening_110_8(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {
