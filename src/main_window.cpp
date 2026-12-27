@@ -261,6 +261,37 @@ void discard_gtk_redo(const Glib::RefPtr<Gsv::Buffer>& buf) {
   buf->set_max_undo_levels(restore == 0 ? 100 : restore);
 }
 
+// The ActionGroup that the next undo would replay: the group just left of
+// the undo manager's location (the tail when the location is at the end).
+// Consecutive single-character typing or Backspace/Delete presses are
+// merged into the previous group when the user action ends, so this
+// pointer only changes when an edit became its own undo step. Returns
+// false when the manager is not the default one and cannot be inspected.
+bool next_undo_group(const Glib::RefPtr<Gsv::Buffer>& buf, void*& group) {
+  group = nullptr;
+  if (!buf) {
+    return false;
+  }
+  GtkSourceUndoManager* mgr = gtk_source_buffer_get_undo_manager(buf->gobj());
+  if (mgr == nullptr) {
+    return false;
+  }
+  const char* type_name = G_OBJECT_TYPE_NAME(mgr);
+  if (type_name == nullptr ||
+      std::strcmp(type_name, "GtkSourceUndoManagerDefault") != 0) {
+    return false;
+  }
+  auto* priv = static_cast<UndoPrivPeek*>(
+      static_cast<UndoManagerPeek*>(static_cast<void*>(mgr))->priv);
+  if (priv == nullptr || priv->groups == nullptr) {
+    return false;
+  }
+  GList* node = priv->location != nullptr ? priv->location->prev
+                                          : priv->groups->tail;
+  group = node != nullptr ? node->data : nullptr;
+  return true;
+}
+
 std::size_t count_newlines(const char* data, std::size_t len) {
   return static_cast<std::size_t>(
       std::count(data, data + len, '\n'));
@@ -1521,6 +1552,10 @@ void MainWindow::connect_document_signals() {
     return;
   }
   disconnect_document_signals();
+  ending_last_group_known_ = next_undo_group(buf, ending_last_group_);
+  ending_action_snapshot_ = false;
+  ending_pre_snapshot_ = false;
+  ending_outside_snapshot_ = false;
   // gtkmm's connect() defaults to after=true. insert-text and delete-range
   // run their default handlers first in that case, so "changed" updates the
   // status before the cache moves and delete-range has already removed the
@@ -1552,6 +1587,14 @@ void MainWindow::connect_document_signals() {
   doc_conns_.push_back(buf->signal_begin_user_action().connect([this]() {
     in_user_action_ = true;
     ending_snapshotted_ = false;
+    // Remember the undo step that a coalesced edit would merge into.
+    ending_group_known_ = next_undo_group(buffer(), ending_group_at_begin_);
+    // A snapshot taken just before this action (bulk replace) belongs to it.
+    if (ending_pre_snapshot_ || ending_outside_snapshot_) {
+      ending_action_snapshot_ = true;
+    }
+    ending_pre_snapshot_ = false;
+    ending_outside_snapshot_ = false;
     // A new edit drops redo, including a Replace All that was undone.
     // Undo and redo themselves open a user action to replay text; that
     // must not throw away the step they are about to walk back to.
@@ -1559,6 +1602,9 @@ void MainWindow::connect_document_signals() {
       drop_redo_generations();
     }
   }));
+  // After the undo manager has merged or appended this action's group.
+  doc_conns_.push_back(buf->signal_end_user_action().connect(
+      [this]() { settle_ending_snapshot(); }, true));
   doc_conns_.push_back(buf->signal_end_user_action().connect([this]() {
     in_user_action_ = false;
     ending_snapshotted_ = false;
@@ -3876,6 +3922,7 @@ void MainWindow::on_text_inserted(const Gtk::TextBuffer::iterator& pos,
     long_window_dirty_ = true;
   }
   track_inserted_endings(pos, text);
+  settle_outside_ending_snapshot();
   utf8_bytes_ += text.bytes();
   newline_count_ += count_newlines(text.data(), text.bytes());
   non_bmp_chars_ += count_non_bmp(text.data(), text.bytes());
@@ -3904,6 +3951,7 @@ void MainWindow::on_text_erased(const Gtk::TextBuffer::iterator& start,
     long_window_dirty_ = true;
   }
   track_erased_endings(start, end);
+  settle_outside_ending_snapshot();
   const Glib::ustring gone = start.get_text(end);
   const std::size_t bytes = gone.bytes();
   const std::size_t newlines = count_newlines(gone.data(), bytes);
@@ -4640,6 +4688,12 @@ bool MainWindow::save_to_path(const std::string& path) {
   // the buffer's modified flag.
   buffer()->set_modified(false);
   set_dirty(false);
+  // The bytes on disk now match the chosen encoding, so the note that the
+  // file was read as Latin-1 no longer describes it.
+  latin1_fallback_ = false;
+  if (info_kind_ == InfoKind::InvalidUtf8 || info_kind_ == InfoKind::SaveHint) {
+    hide_info();
+  }
   update_status();
   remember_recent(path);
   return true;
@@ -5958,6 +6012,10 @@ void MainWindow::clear_ending_history() {
   pending_kinds_.clear();
   have_pending_kinds_ = false;
   ending_snapshotted_ = false;
+  ending_action_snapshot_ = false;
+  ending_pre_snapshot_ = false;
+  ending_outside_snapshot_ = false;
+  ending_last_group_known_ = next_undo_group(buffer(), ending_last_group_);
 }
 
 std::vector<char> MainWindow::ending_kinds() const {
@@ -5987,13 +6045,67 @@ void MainWindow::snapshot_endings() {
     return;
   }
   ending_undo_.push_back(ending_kinds());
-  if (ending_undo_.size() > 100) {
+  // GtkSourceBuffer keeps at most 100 undo steps; so does this stack. A
+  // snapshot pushed inside a user action is only provisional until the
+  // action ends (it may merge into the previous undo step), so the trim
+  // waits for settle_ending_snapshot().
+  if (!in_user_action_ && ending_undo_.size() > 101) {
     ending_undo_.erase(ending_undo_.begin());
   }
   ending_redo_.clear();
   if (in_user_action_) {
     ending_snapshotted_ = true;
+    ending_action_snapshot_ = true;
+  } else {
+    // Either an edit outside any user action (already merged or appended
+    // by the undo manager) or a snapshot taken just before an action.
+    ending_outside_snapshot_ = true;
   }
+}
+
+void MainWindow::settle_ending_snapshot() {
+  if (history_replay_ || ending_restore_ || seeding_) {
+    ending_action_snapshot_ = false;
+    ending_last_group_known_ = next_undo_group(buffer(), ending_last_group_);
+    return;
+  }
+  if (!ending_action_snapshot_) {
+    ending_last_group_known_ = next_undo_group(buffer(), ending_last_group_);
+    return;
+  }
+  ending_action_snapshot_ = false;
+  void* now = nullptr;
+  if (ending_group_known_ && next_undo_group(buffer(), now) &&
+      now == ending_group_at_begin_ && !ending_undo_.empty()) {
+    // The action was merged into the previous undo step (coalesced
+    // typing, Backspace, or Delete), so undo will revert both together.
+    // Drop the snapshot that was pushed for this action alone.
+    ending_undo_.pop_back();
+  }
+  if (ending_undo_.size() > 100) {
+    ending_undo_.erase(ending_undo_.begin());
+  }
+  ending_last_group_known_ = next_undo_group(buffer(), ending_last_group_);
+}
+
+void MainWindow::settle_outside_ending_snapshot() {
+  if (!ending_outside_snapshot_) {
+    return;
+  }
+  ending_outside_snapshot_ = false;
+  if (in_user_action_ || history_replay_ || ending_restore_ || seeding_) {
+    return;
+  }
+  void* now = nullptr;
+  if (ending_last_group_known_ && next_undo_group(buffer(), now) &&
+      now == ending_last_group_ && !ending_undo_.empty()) {
+    // Merged into the previous undo step.
+    ending_undo_.pop_back();
+  }
+  if (ending_undo_.size() > 100) {
+    ending_undo_.erase(ending_undo_.begin());
+  }
+  ending_last_group_known_ = next_undo_group(buffer(), ending_last_group_);
 }
 
 void MainWindow::track_inserted_endings(const Gtk::TextIter& pos,
@@ -6102,7 +6214,8 @@ MainWindow::DiskChangeChoice MainWindow::confirm_file_changed(
       "this window, or reload the copy on disk?");
   dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
   dlg.add_button("_Reload", Gtk::RESPONSE_APPLY);
-  dlg.add_button("_Replace", Gtk::RESPONSE_ACCEPT);
+  // Distinct mnemonic from _Reload so Alt+R activates Reload.
+  dlg.add_button("Re_place", Gtk::RESPONSE_ACCEPT);
   dlg.set_default_response(Gtk::RESPONSE_CANCEL);
   const int resp = run_window_modal(dlg);
   if (resp == Gtk::RESPONSE_ACCEPT) {

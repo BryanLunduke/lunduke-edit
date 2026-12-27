@@ -204,6 +204,8 @@ private:
   void track_inserted_endings(const Gtk::TextIter& pos, const Glib::ustring& text);
   void track_erased_endings(const Gtk::TextIter& start, const Gtk::TextIter& end);
   void snapshot_endings();
+  void settle_ending_snapshot();
+  void settle_outside_ending_snapshot();
   void apply_ending_kinds(const std::vector<char>& kinds);
   std::vector<char> ending_kinds() const;
   void clear_ending_history();
@@ -626,6 +628,15 @@ private:
   bool ending_restore_{false};
   bool in_user_action_{false};
   bool ending_snapshotted_{false};
+  // Undo-step coalescing: a snapshot pushed for an edit that GtkSourceView
+  // merges into the previous undo step is dropped when the edit settles.
+  void* ending_group_at_begin_{nullptr};
+  bool ending_group_known_{false};
+  void* ending_last_group_{nullptr};
+  bool ending_last_group_known_{false};
+  bool ending_action_snapshot_{false};
+  bool ending_pre_snapshot_{false};
+  bool ending_outside_snapshot_{false};
   bool force_replace_{false};
   std::string loaded_bytes_;
   Glib::ustring loaded_text_;
