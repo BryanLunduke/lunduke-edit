@@ -1101,6 +1101,8 @@ int run_modal(Application& app, Dialog& dlg) {
   return response;
 }
 
+
+
 bool unmodified_insert_key(GdkEventKey* event) {
   if (event == nullptr) {
     return false;
@@ -1164,6 +1166,20 @@ bool MainWindow::parse_go_to_line(const std::string& text, int& line) {
   } catch (const std::exception&) {
     return false;
   }
+}
+
+template <typename Dialog>
+int MainWindow::run_window_modal(Dialog& dlg) {
+  const auto alive = alive_;
+  auto& app = app_;
+  ++modal_depth_;
+  app.push_reentry();
+  const int response = dlg.run();
+  if (*alive && modal_depth_ > 0) {
+    --modal_depth_;
+  }
+  app.pop_reentry();
+  return response;
 }
 
 MainWindow::MainWindow(Application& app) : app_(app) {
@@ -1291,6 +1307,20 @@ MainWindow::MainWindow(Application& app) : app_(app) {
       };
   g_signal_connect(text_view_.gobj(), "paste-clipboard", G_CALLBACK(paste_cb),
                    this);
+  void (*drag_get_cb)(GtkWidget*, GdkDragContext*, GtkSelectionData*, guint,
+                      guint, gpointer) =
+      [](GtkWidget* widget, GdkDragContext* context,
+         GtkSelectionData* selection_data, guint info, guint time,
+         gpointer user) {
+        static_cast<MainWindow*>(user)->handle_drag_data_get(
+            widget, context, selection_data, info, time);
+      };
+  g_signal_connect(text_view_.gobj(), "drag-data-get", G_CALLBACK(drag_get_cb),
+                   this);
+  text_view_.signal_realize().connect([this]() { sync_primary_selection(); },
+                                      true);
+  text_view_.property_buffer().signal_changed().connect(
+      [this]() { sync_primary_selection(); });
   text_view_.signal_button_press_event().connect(
       sigc::mem_fun(*this, &MainWindow::on_text_button_press), false);
   text_view_.signal_button_release_event().connect(
@@ -1421,6 +1451,8 @@ struct MainWindow::LoadState {
 };
 
 MainWindow::~MainWindow() {
+  release_primary_clipboard();
+  restore_primary_clipboard_for_view();
   if (alive_) {
     *alive_ = false;
   }
@@ -1594,6 +1626,8 @@ void MainWindow::adopt_document_buffer(const Glib::RefPtr<Gsv::Buffer>& neu) {
   font_tag_.reset();
   doc_buffer_ = neu;
   if (!view_parked_) {
+    release_primary_clipboard();
+    restore_primary_clipboard_for_view();
     text_view_.set_buffer(doc_buffer_);
   }
   auto table = doc_buffer_->get_tag_table();
@@ -1709,6 +1743,8 @@ void MainWindow::park_document_view() {
   } else if (scratch_buffer_->get_char_count() != 0) {
     scratch_buffer_->set_text("");
   }
+  release_primary_clipboard();
+  restore_primary_clipboard_for_view();
   text_view_.set_buffer(scratch_buffer_);
   view_parked_ = true;
 }
@@ -1724,6 +1760,7 @@ void MainWindow::unpark_document_view() {
     layout_guard_ = true;
   }
   if (doc_buffer_) {
+    restore_primary_clipboard_for_view();
     text_view_.set_buffer(doc_buffer_);
   }
   view_parked_ = false;
@@ -2463,7 +2500,7 @@ bool MainWindow::confirm_large_open(const std::string& path) {
   dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
   dlg.add_button("_Open", Gtk::RESPONSE_ACCEPT);
   dlg.set_default_response(Gtk::RESPONSE_CANCEL);
-  return run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+  return run_window_modal(dlg) == Gtk::RESPONSE_ACCEPT;
 }
 
 bool MainWindow::edits_path(const std::string& path) const {
@@ -3893,6 +3930,7 @@ void MainWindow::on_buffer_changed() {
   update_bytes_status();
   update_cursor_status();
   sync_long_line_window();
+  sync_primary_selection();
   if (text_view_.get_wrap_mode() != Gtk::WRAP_NONE) {
     auto buf = buffer();
     if (buf) {
@@ -3988,7 +4026,7 @@ void MainWindow::report_error(const Glib::ustring& primary,
   Gtk::MessageDialog dlg(*this, primary, false, Gtk::MESSAGE_ERROR,
                          Gtk::BUTTONS_OK, true);
   dlg.set_secondary_text(secondary);
-  run_modal(app_, dlg);
+  run_window_modal(dlg);
 }
 
 void MainWindow::on_cursor_moved(
@@ -3999,12 +4037,19 @@ void MainWindow::on_cursor_moved(
   if (seeding_) {
     return;
   }
-  if (mark == buffer()->get_insert()) {
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
+  if (mark == buf->get_insert()) {
     update_cursor_status();
     sync_long_line_window();
     if (!view_parked_ && !loading_) {
       note_caret_for_reveal();
     }
+  }
+  if (mark == buf->get_insert() || mark == buf->get_selection_bound()) {
+    sync_primary_selection();
   }
 }
 
@@ -4099,7 +4144,7 @@ bool MainWindow::confirm_discard_or_save(DiscardKind kind) {
     dlg.add_button("_Save", Gtk::RESPONSE_ACCEPT);
   }
   dlg.set_default_response(default_response);
-  const int resp = run_modal(app_, dlg);
+  const int resp = run_window_modal(dlg);
   if (resp == Gtk::RESPONSE_CANCEL || resp == Gtk::RESPONSE_DELETE_EVENT) {
     return false;
   }
@@ -4181,7 +4226,7 @@ void MainWindow::on_open() {
   filter->add_pattern("*.md");
   filter->add_pattern("*");
   dlg.add_filter(filter);
-  if (run_modal(app_, dlg) != Gtk::RESPONSE_ACCEPT) {
+  if (run_window_modal(dlg) != Gtk::RESPONSE_ACCEPT) {
     return;
   }
   auto file = dlg.get_file();
@@ -4223,9 +4268,13 @@ bool MainWindow::save_to_path(const std::string& path) {
     file_unreadable_ = true;
     set_dirty(true);
     if (!disk_error_noted_) {
+      const auto alive = alive_;
       report_error(
           "This path cannot be written.",
           std::string("Use Save As to keep the text.\n") + disk.message);
+      if (!*alive) {
+        return false;
+      }
       disk_error_noted_ = true;
     }
     return false;
@@ -4235,8 +4284,9 @@ bool MainWindow::save_to_path(const std::string& path) {
     set_dirty(true);
   }
   if (disk.kind == DiskIdentity::Changed && !force_replace_) {
+    const auto alive = alive_;
     const DiskChangeChoice choice = confirm_file_changed(path);
-    if (choice == DiskChangeChoice::Cancel) {
+    if (!*alive || choice == DiskChangeChoice::Cancel) {
       return false;
     }
     if (choice == DiskChangeChoice::Reload) {
@@ -4247,6 +4297,9 @@ bool MainWindow::save_to_path(const std::string& path) {
         force_replace_ = true;
         const bool proceed =
             confirm_discard_or_save(DiscardKind::ReloadDisk);
+        if (!*alive) {
+          return false;
+        }
         force_replace_ = false;
         if (!proceed) {
           return false;
@@ -4296,7 +4349,7 @@ bool MainWindow::save_to_path(const std::string& path) {
       dlg.add_button("_Save Anyway", Gtk::RESPONSE_ACCEPT);
       dlg.set_default_response(Gtk::RESPONSE_CANCEL);
       const auto alive = alive_;
-      proceed = run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+      proceed = run_window_modal(dlg) == Gtk::RESPONSE_ACCEPT;
       if (!*alive) {
         return false;
       }
@@ -4430,7 +4483,7 @@ bool MainWindow::save_as_dialog() {
     dlg.set_current_name("Untitled.txt");
   }
   const auto alive = alive_;
-  if (run_modal(app_, dlg) != Gtk::RESPONSE_ACCEPT) {
+  if (run_window_modal(dlg) != Gtk::RESPONSE_ACCEPT) {
     return false;
   }
   if (!*alive) {
@@ -4460,6 +4513,11 @@ void MainWindow::on_exit() {
 }
 
 bool MainWindow::on_delete_event(GdkEventAny* /*event*/) {
+  // Reject closing the window while a modal dialog owned by this window is
+  // running on the stack so the window cannot be freed beneath the modal.
+  if (modal_depth_ > 0) {
+    return true;
+  }
   // Closing during a load cancels the read and finishes the close after
   // the loader returns, so this window is not freed mid-open.
   if (loading_ && load_) {
@@ -4572,6 +4630,7 @@ void MainWindow::stage_replace_undo() {
   staged_replace_.newline_count = newline_count_;
   staged_replace_.had_lines = !source_lines_.empty();
   staged_replace_.long_line = long_line_present_;
+  staged_replace_.virtual_breaks = virtual_breaks_;
   if (staged_replace_.had_lines) {
     staged_replace_.kinds = ending_kinds();
   }
@@ -4602,6 +4661,7 @@ MainWindow::DocGeneration MainWindow::capture_generation() {
   frame.newline_count = newline_count_;
   frame.had_lines = !source_lines_.empty();
   frame.long_line = long_line_present_;
+  frame.virtual_breaks = virtual_breaks_;
   if (frame.had_lines) {
     frame.kinds = ending_kinds();
   }
@@ -4621,6 +4681,7 @@ void MainWindow::install_generation(DocGeneration& frame) {
   utf8_bytes_ = frame.utf8_bytes;
   newline_count_ = frame.newline_count;
   long_line_present_ = frame.long_line;
+  virtual_breaks_ = frame.virtual_breaks;
   if (long_line_present_) {
     force_wrap_off();
   }
@@ -4805,6 +4866,166 @@ void MainWindow::handle_copy_clipboard(GtkTextView* view) {
 void MainWindow::handle_cut_clipboard(GtkTextView* view) {
   g_signal_stop_emission_by_name(view, "cut-clipboard");
   on_cut();
+}
+
+void MainWindow::handle_drag_data_get(GtkWidget* widget,
+                                      GdkDragContext* /*context*/,
+                                      GtkSelectionData* selection_data,
+                                      guint /*info*/, guint /*time*/) {
+  if (!selection_data) {
+    return;
+  }
+  GdkAtom target = gtk_selection_data_get_target(selection_data);
+  if (!gtk_targets_include_text(&target, 1)) {
+    return;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
+  Gtk::TextIter sel_a;
+  Gtk::TextIter sel_b;
+  if (!buf->get_selection_bounds(sel_a, sel_b) || sel_a == sel_b) {
+    return;
+  }
+  const std::string text = extract_logical_range(buf, sel_a, sel_b);
+  gtk_selection_data_set_text(selection_data, text.data(),
+                              static_cast<gint>(text.size()));
+  if (widget && g_signal_get_invocation_hint(widget) != nullptr) {
+    g_signal_stop_emission_by_name(widget, "drag-data-get");
+  }
+}
+
+void MainWindow::restore_primary_clipboard_for_view() {
+  if (!primary_detached_buf_) {
+    return;
+  }
+  if (text_view_.get_realized()) {
+    GtkClipboard* primary = gtk_widget_get_clipboard(
+        GTK_WIDGET(text_view_.gobj()), GDK_SELECTION_PRIMARY);
+    if (primary) {
+      gtk_text_buffer_add_selection_clipboard(
+          GTK_TEXT_BUFFER(primary_detached_buf_->gobj()), primary);
+    }
+  }
+  primary_detached_buf_.reset();
+}
+
+void MainWindow::release_primary_clipboard() {
+  if (!primary_owner_) {
+    return;
+  }
+  PrimaryOwner* old = primary_owner_;
+  old->window = nullptr;
+  primary_owner_ = nullptr;
+  if (text_view_.get_realized()) {
+    GtkClipboard* primary = gtk_widget_get_clipboard(
+        GTK_WIDGET(text_view_.gobj()), GDK_SELECTION_PRIMARY);
+    if (primary) {
+      gtk_clipboard_clear(primary);
+    }
+  }
+}
+
+void MainWindow::sync_primary_selection() {
+  if (seeding_ || view_parked_ || loading_ || !text_view_.get_realized()) {
+    return;
+  }
+  auto buf = buffer();
+  if (!buf) {
+    return;
+  }
+  GtkClipboard* primary = gtk_widget_get_clipboard(
+      GTK_WIDGET(text_view_.gobj()), GDK_SELECTION_PRIMARY);
+  if (!primary) {
+    return;
+  }
+  Gtk::TextIter sel_a;
+  Gtk::TextIter sel_b;
+  const bool had_sel =
+      buf->get_selection_bounds(sel_a, sel_b) && sel_a != sel_b;
+  // Detach GtkTextBuffer's built-in PRIMARY handler only when it currently
+  // owns PRIMARY (guaranteeing it is registered and avoiding Gtk-CRITICAL).
+  // Removing the selection clipboard may clear the buffer's selection via
+  // GtkTextBuffer's clear callback, so restore the exact selection afterward.
+  if (gtk_clipboard_get_owner(primary) == G_OBJECT(buf->gobj())) {
+    const int ins_off = buf->get_iter_at_mark(buf->get_insert()).get_offset();
+    const int bnd_off =
+        buf->get_iter_at_mark(buf->get_selection_bound()).get_offset();
+    gtk_text_buffer_remove_selection_clipboard(GTK_TEXT_BUFFER(buf->gobj()),
+                                               primary);
+    primary_detached_buf_ = buf;
+    if (had_sel && ins_off != bnd_off && !buf->get_has_selection()) {
+      const bool prev_seeding = seeding_;
+      seeding_ = true;
+      buf->select_range(buf->get_iter_at_offset(ins_off),
+                        buf->get_iter_at_offset(bnd_off));
+      seeding_ = prev_seeding;
+    }
+  }
+  const bool has_sel =
+      buf->get_selection_bounds(sel_a, sel_b) && sel_a != sel_b;
+  if (!has_sel) {
+    release_primary_clipboard();
+    return;
+  }
+  if (primary_owner_) {
+    return;
+  }
+  auto* owner = new PrimaryOwner{this};
+  GtkTargetList* list = gtk_target_list_new(nullptr, 0);
+  gtk_target_list_add_text_targets(list, 0);
+  gint n_targets = 0;
+  GtkTargetEntry* targets = gtk_target_table_new_from_list(list, &n_targets);
+  gtk_target_list_unref(list);
+
+  auto get_cb = [](GtkClipboard* /*clip*/, GtkSelectionData* selection_data,
+                   guint /*info*/, gpointer user_data) {
+    auto* o = static_cast<PrimaryOwner*>(user_data);
+    if (!o || !o->window) {
+      return;
+    }
+    MainWindow* self = o->window;
+    auto b = self->buffer();
+    if (!b) {
+      return;
+    }
+    Gtk::TextIter a;
+    Gtk::TextIter e;
+    if (!b->get_selection_bounds(a, e) || a == e) {
+      return;
+    }
+    const std::string text = self->extract_logical_range(b, a, e);
+    gtk_selection_data_set_text(selection_data, text.data(),
+                                static_cast<gint>(text.size()));
+  };
+  auto clear_cb = [](GtkClipboard* /*clip*/, gpointer user_data) {
+    auto* o = static_cast<PrimaryOwner*>(user_data);
+    if (!o) {
+      return;
+    }
+    MainWindow* self = o->window;
+    if (self && self->primary_owner_ == o) {
+      self->primary_owner_ = nullptr;
+      if (!self->seeding_ && !self->view_parked_ && !self->loading_) {
+        if (auto b = self->buffer()) {
+          if (b->get_has_selection()) {
+            b->place_cursor(b->get_iter_at_mark(b->get_insert()));
+          }
+        }
+      }
+    }
+    delete o;
+  };
+
+  if (gtk_clipboard_set_with_data(primary, targets,
+                                  static_cast<guint>(n_targets), get_cb,
+                                  clear_cb, owner)) {
+    primary_owner_ = owner;
+  } else {
+    delete owner;
+  }
+  gtk_target_table_free(targets, n_targets);
 }
 
 bool MainWindow::read_clipboard_text(const Glib::RefPtr<Gtk::Clipboard>& clip,
@@ -5257,7 +5478,7 @@ bool MainWindow::reopen_with_encoding(const std::string& encoding) {
       dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
       dlg.add_button("_Discard and Reopen", Gtk::RESPONSE_ACCEPT);
       dlg.set_default_response(Gtk::RESPONSE_CANCEL);
-      discard = run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+      discard = run_window_modal(dlg) == Gtk::RESPONSE_ACCEPT;
       if (!*alive) {
         return false;
       }
@@ -5526,6 +5747,14 @@ void MainWindow::track_erased_endings(const Gtk::TextIter& start,
   }
   // Each deleted newline drops that line's ending. The line the deletion
   // ends on keeps its own ending and receives the surviving text.
+  if (virtual_breaks_ > 0) {
+    for (int i = start_line; i < end_line; ++i) {
+      if (source_lines_[static_cast<std::size_t>(i)].kind == 'v' &&
+          virtual_breaks_ > 0) {
+        --virtual_breaks_;
+      }
+    }
+  }
   source_lines_.erase(source_lines_.begin() + start_line,
                       source_lines_.begin() + end_line);
 }
@@ -5567,7 +5796,7 @@ MainWindow::DiskChangeChoice MainWindow::confirm_file_changed(
   dlg.add_button("_Reload", Gtk::RESPONSE_APPLY);
   dlg.add_button("_Replace", Gtk::RESPONSE_ACCEPT);
   dlg.set_default_response(Gtk::RESPONSE_CANCEL);
-  const int resp = run_modal(app_, dlg);
+  const int resp = run_window_modal(dlg);
   if (resp == Gtk::RESPONSE_ACCEPT) {
     return DiskChangeChoice::Replace;
   }
@@ -5742,21 +5971,261 @@ Gtk::TextSearchFlags MainWindow::search_flags(const FindOptions& opts) const {
   return flags;
 }
 
+bool MainWindow::has_virtual_breaks(
+    const Glib::RefPtr<Gsv::Buffer>& buf) const {
+  return buf && virtual_breaks_ > 0 &&
+         static_cast<int>(source_lines_.size()) == buf->get_line_count();
+}
+
+std::size_t MainWindow::count_virtual_breaks_in_source_lines() const {
+  std::size_t n = 0;
+  for (const auto& line : source_lines_) {
+    if (line.kind == 'v') {
+      ++n;
+    }
+  }
+  return n;
+}
+
+bool MainWindow::search_with_virtual_breaks(
+    const Glib::RefPtr<Gsv::Buffer>& buf, const Gtk::TextIter& from,
+    const Gtk::TextIter& limit, const Glib::ustring& needle,
+    bool case_sensitive, bool backward, Gtk::TextIter& match_start,
+    Gtk::TextIter& match_end) const {
+  if (!buf || needle.empty()) {
+    return false;
+  }
+  Gtk::TextIter range_a = backward ? limit : from;
+  Gtk::TextIter range_b = backward ? from : limit;
+  if (range_a.compare(range_b) >= 0) {
+    return false;
+  }
+  const int base_off = range_a.get_offset();
+  const Glib::ustring raw = buf->get_text(range_a, range_b, true);
+  const std::string& bytes = raw.raw();
+
+  // Strip synthetic 'v' virtual line breaks while recording the logical
+  // character offset of each skipped break so any match maps back to exact
+  // buffer offsets in O(log V).
+  std::string logical;
+  logical.reserve(bytes.size());
+  std::vector<int> vbreaks;
+  int line = range_a.get_line();
+  int lchars = 0;
+  std::size_t pos = 0;
+  while (pos < bytes.size()) {
+    const std::size_t nl = bytes.find('\n', pos);
+    const std::size_t seg_end = (nl == std::string::npos) ? bytes.size() : nl;
+    if (seg_end > pos) {
+      const char* seg = bytes.data() + pos;
+      const std::size_t seg_len = seg_end - pos;
+      logical.append(seg, seg_len);
+      lchars += static_cast<int>(
+          g_utf8_strlen(seg, static_cast<gssize>(seg_len)));
+    }
+    if (nl == std::string::npos) {
+      break;
+    }
+    const bool is_virtual =
+        line >= 0 && static_cast<std::size_t>(line) < source_lines_.size() &&
+        source_lines_[static_cast<std::size_t>(line)].kind == 'v';
+    if (is_virtual) {
+      vbreaks.push_back(lchars);
+    } else {
+      logical.push_back('\n');
+      ++lchars;
+    }
+    ++line;
+    pos = nl + 1;
+  }
+
+  auto map_to_iters = [&](int lstart, int lend) {
+    const int vb_before_start = static_cast<int>(
+        std::upper_bound(vbreaks.begin(), vbreaks.end(), lstart) -
+        vbreaks.begin());
+    const int vb_before_end = static_cast<int>(
+        std::lower_bound(vbreaks.begin(), vbreaks.end(), lend) -
+        vbreaks.begin());
+    match_start = buf->get_iter_at_offset(base_off + lstart + vb_before_start);
+    match_end = buf->get_iter_at_offset(base_off + lend + vb_before_end);
+  };
+
+  if (case_sensitive) {
+    const std::string& nbytes = needle.raw();
+    if (nbytes.size() > logical.size()) {
+      return false;
+    }
+    const std::size_t found =
+        backward ? logical.rfind(nbytes) : logical.find(nbytes);
+    if (found == std::string::npos) {
+      return false;
+    }
+    const int lstart = static_cast<int>(
+        g_utf8_strlen(logical.data(), static_cast<gssize>(found)));
+    const int lend = lstart + static_cast<int>(needle.length());
+    map_to_iters(lstart, lend);
+    return true;
+  }
+
+  // Case-insensitive search: ASCII fast path, Unicode casefold fallback.
+  auto is_ascii_str = [](const char* data, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (static_cast<unsigned char>(data[i]) >= 128) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const std::string& nbytes = needle.raw();
+  if (is_ascii_str(nbytes.data(), nbytes.size()) &&
+      is_ascii_str(logical.data(), logical.size())) {
+    if (nbytes.size() > logical.size()) {
+      return false;
+    }
+    std::string fl(logical.size(), '\0');
+    for (std::size_t i = 0; i < logical.size(); ++i) {
+      fl[i] = static_cast<char>(g_ascii_tolower(logical[i]));
+    }
+    std::string fn(nbytes.size(), '\0');
+    for (std::size_t i = 0; i < nbytes.size(); ++i) {
+      fn[i] = static_cast<char>(g_ascii_tolower(nbytes[i]));
+    }
+    const std::size_t found = backward ? fl.rfind(fn) : fl.find(fn);
+    if (found == std::string::npos) {
+      return false;
+    }
+    map_to_iters(static_cast<int>(found),
+                 static_cast<int>(found + fn.size()));
+    return true;
+  }
+
+  // General Unicode casefold with per-character byte boundary map.
+  const Glib::ustring folded_needle = needle.casefold();
+  const std::string& fn = folded_needle.raw();
+  if (fn.empty()) {
+    return false;
+  }
+  std::string fl;
+  fl.reserve(logical.size());
+  std::vector<std::size_t> char_byte_starts;
+  char_byte_starts.reserve(static_cast<std::size_t>(lchars) + 1);
+  const char* p = logical.data();
+  const char* const p_end = logical.data() + logical.size();
+  while (p < p_end) {
+    char_byte_starts.push_back(fl.size());
+    const char* next = g_utf8_next_char(p);
+    gchar* cf = g_utf8_casefold(p, static_cast<gssize>(next - p));
+    if (cf) {
+      fl.append(cf);
+      g_free(cf);
+    }
+    p = next;
+  }
+  char_byte_starts.push_back(fl.size());
+  if (fn.size() > fl.size()) {
+    return false;
+  }
+  std::size_t search_pos = backward ? fl.size() : 0;
+  while (true) {
+    const std::size_t found =
+        backward ? fl.rfind(fn, search_pos) : fl.find(fn, search_pos);
+    if (found == std::string::npos) {
+      return false;
+    }
+    const std::size_t found_end = found + fn.size();
+    const auto it_s = std::lower_bound(char_byte_starts.begin(),
+                                       char_byte_starts.end(), found);
+    const auto it_e = std::lower_bound(char_byte_starts.begin(),
+                                       char_byte_starts.end(), found_end);
+    if (it_s != char_byte_starts.end() && *it_s == found &&
+        it_e != char_byte_starts.end() && *it_e == found_end) {
+      const int lstart = static_cast<int>(it_s - char_byte_starts.begin());
+      const int lend = static_cast<int>(it_e - char_byte_starts.begin());
+      map_to_iters(lstart, lend);
+      return true;
+    }
+    if (backward) {
+      if (found == 0) {
+        return false;
+      }
+      search_pos = found - 1;
+    } else {
+      search_pos = found + 1;
+      if (search_pos >= fl.size()) {
+        return false;
+      }
+    }
+  }
+}
+
+std::vector<char> MainWindow::compute_replaced_kinds(
+    const Glib::RefPtr<Gsv::Buffer>& buf,
+    const std::vector<std::pair<int, int>>& hits,
+    const Glib::ustring& repl) const {
+  if (!buf || source_lines_.empty() ||
+      static_cast<int>(source_lines_.size()) != buf->get_line_count()) {
+    return {};
+  }
+  std::vector<char> kinds = ending_kinds();
+  const int repl_nl =
+      static_cast<int>(count_newlines(repl.data(), repl.bytes()));
+  const char new_kind = style_kind(newline_style_);
+  for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+    const int line_a = buf->get_iter_at_offset(it->first).get_line();
+    const int line_b = buf->get_iter_at_offset(it->second).get_line();
+    if (line_a < 0 || line_b < line_a ||
+        line_b > static_cast<int>(kinds.size())) {
+      return {};
+    }
+    if (line_b > line_a) {
+      kinds.erase(kinds.begin() + line_a, kinds.begin() + line_b);
+    }
+    if (repl_nl > 0) {
+      kinds.insert(kinds.begin() + line_a, static_cast<std::size_t>(repl_nl),
+                   new_kind);
+    }
+  }
+  return kinds;
+}
+
 bool MainWindow::is_entire_word(const Gtk::TextIter& start,
                                 const Gtk::TextIter& end) const {
   auto is_word_char = [](gunichar c) {
     return c != 0 && (g_unichar_isalnum(c) || c == '_' || c == '-');
   };
+  const bool vbreaks = has_virtual_breaks(doc_buffer_);
   bool left_ok = true;
   if (!start.is_start()) {
     auto prev = start;
-    if (prev.backward_char()) {
+    while (prev.backward_char()) {
+      if (vbreaks && prev.get_char() == '\n') {
+        const int ln = prev.get_line();
+        if (ln >= 0 && static_cast<std::size_t>(ln) < source_lines_.size() &&
+            source_lines_[static_cast<std::size_t>(ln)].kind == 'v') {
+          continue;
+        }
+      }
       left_ok = !is_word_char(prev.get_char());
+      break;
     }
   }
   bool right_ok = true;
   if (!end.is_end()) {
-    right_ok = !is_word_char(end.get_char());
+    auto next = end;
+    while (!next.is_end()) {
+      if (vbreaks && next.get_char() == '\n') {
+        const int ln = next.get_line();
+        if (ln >= 0 && static_cast<std::size_t>(ln) < source_lines_.size() &&
+            source_lines_[static_cast<std::size_t>(ln)].kind == 'v') {
+          if (!next.forward_char()) {
+            break;
+          }
+          continue;
+        }
+      }
+      right_ok = !is_word_char(next.get_char());
+      break;
+    }
   }
   return left_ok && right_ok;
 }
@@ -5804,7 +6273,9 @@ void MainWindow::clear_extend_anchor() {
 bool MainWindow::selection_matches_needle(const FindOptions& opts,
                                           const Gtk::TextIter& a,
                                           const Gtk::TextIter& b) const {
-  Glib::ustring selected = a.get_text(b);
+  auto buf = doc_buffer_;
+  Glib::ustring selected =
+      buf ? Glib::ustring(extract_logical_range(buf, a, b)) : a.get_text(b);
   Glib::ustring needle = opts.search_for;
   if (!opts.case_sensitive) {
     selected = selected.casefold();
@@ -5950,8 +6421,12 @@ MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool
     Gtk::TextIter match_start, match_end;
     Gtk::TextIter cursor = from;
     const int guard = buf->get_char_count() + 2;
-    const int extend =
+    const bool vbreaks = has_virtual_breaks(buf);
+    const int base_extend =
         std::max(0, static_cast<int>(opts.search_for.length()) - 1);
+    const int extend =
+        vbreaks ? base_extend + (base_extend / static_cast<int>(kVirtualChunk)) + 4
+                : base_extend;
     auto yield_slice = []() {
       // One turn so a timer can run, then a few already-queued events.
       g_main_context_iteration(nullptr, FALSE);
@@ -5988,8 +6463,13 @@ MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool
           }
           search_limit = ext;
         }
-        found = cursor.backward_search(opts.search_for, flags, match_start,
-                                       match_end, search_limit);
+        found = vbreaks
+                    ? search_with_virtual_breaks(
+                          buf, cursor, search_limit, opts.search_for,
+                          opts.case_sensitive, true, match_start, match_end)
+                    : cursor.backward_search(opts.search_for, flags,
+                                             match_start, match_end,
+                                             search_limit);
       } else {
         if (slice_bound.forward_chars(kFindSliceChars) &&
             slice_bound < range_end) {
@@ -6011,8 +6491,12 @@ MainWindow::FindMatchResult MainWindow::find_match(const FindOptions& opts, bool
           }
           search_limit = ext;
         }
-        found = cursor.forward_search(opts.search_for, flags, match_start,
-                                      match_end, search_limit);
+        found = vbreaks
+                    ? search_with_virtual_breaks(
+                          buf, cursor, search_limit, opts.search_for,
+                          opts.case_sensitive, false, match_start, match_end)
+                    : cursor.forward_search(opts.search_for, flags, match_start,
+                                            match_end, search_limit);
       }
       if (!found) {
         if (!limited) {
@@ -6124,10 +6608,14 @@ int MainWindow::count_matches(const FindOptions& opts) {
   }
 
   int count = 0;
+  const bool vbreaks = has_virtual_breaks(buf);
   Gtk::TextIter cursor = range_begin;
   Gtk::TextIter match_start, match_end;
-  while (cursor.forward_search(opts.search_for, flags, match_start, match_end,
-                               range_end)) {
+  while (vbreaks ? search_with_virtual_breaks(
+                       buf, cursor, range_end, opts.search_for,
+                       opts.case_sensitive, false, match_start, match_end)
+                 : cursor.forward_search(opts.search_for, flags, match_start,
+                                         match_end, range_end)) {
     if (!opts.entire_word || is_entire_word(match_start, match_end)) {
       ++count;
     }
@@ -6242,7 +6730,7 @@ bool MainWindow::confirm_huge_undo(std::size_t bytes) {
   dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
   dlg.add_button("_Replace", Gtk::RESPONSE_ACCEPT);
   dlg.set_default_response(Gtk::RESPONSE_CANCEL);
-  return run_modal(app_, dlg) == Gtk::RESPONSE_ACCEPT;
+  return run_window_modal(dlg) == Gtk::RESPONSE_ACCEPT;
 }
 
 void MainWindow::finish_find_scan(bool show_result) {
@@ -6299,7 +6787,7 @@ void MainWindow::finish_find_scan(bool show_result) {
       }
       Gtk::MessageDialog info(*dlg, message, false, Gtk::MESSAGE_INFO,
                               Gtk::BUTTONS_OK, true);
-      run_modal(app_, info);
+      run_window_modal(info);
     } else if (kind == FindScan::Kind::ReplaceAll) {
       Gtk::MessageDialog info(
           *dlg,
@@ -6307,7 +6795,7 @@ void MainWindow::finish_find_scan(bool show_result) {
               (count == 1 ? " occurrence." : " occurrences."),
           false, Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
       info.set_title("Replace All");
-      run_modal(app_, info);
+      run_window_modal(info);
     }
   }
   if (!*alive) {
@@ -6354,12 +6842,21 @@ MainWindow::SearchStep MainWindow::step_search(bool backward, int& cursor_off,
     ++scanned;
     Gtk::TextIter ms, me;
     bool found = false;
+    const bool vbreaks = has_virtual_breaks(buf);
     if (backward) {
-      found = cursor.backward_search(find_scan_.opts.search_for, flags, ms, me,
-                                     range_begin);
+      found = vbreaks
+                  ? search_with_virtual_breaks(
+                        buf, cursor, range_begin, find_scan_.opts.search_for,
+                        find_scan_.opts.case_sensitive, true, ms, me)
+                  : cursor.backward_search(find_scan_.opts.search_for, flags,
+                                           ms, me, range_begin);
     } else {
-      found = cursor.forward_search(find_scan_.opts.search_for, flags, ms, me,
-                                    range_end);
+      found = vbreaks
+                  ? search_with_virtual_breaks(
+                        buf, cursor, range_end, find_scan_.opts.search_for,
+                        find_scan_.opts.case_sensitive, false, ms, me)
+                  : cursor.forward_search(find_scan_.opts.search_for, flags, ms,
+                                          me, range_end);
     }
     if (!found) {
       find_scan_.slice_steps = scanned;
@@ -6624,7 +7121,8 @@ bool MainWindow::pump_replace() {
     find_scan_.mode_chosen = true;
     find_scan_.replace_start = range_begin.get_offset();
     find_scan_.replace_end = range_end.get_offset();
-    find_scan_.literal = !find_scan_.opts.entire_word;
+    find_scan_.literal =
+        !find_scan_.opts.entire_word && !has_virtual_breaks(buf);
     set_replace_progress(0);
   }
 
@@ -6762,10 +7260,24 @@ bool MainWindow::pump_replace_commit() {
         count_newlines(find_scan_.hay.data(), find_scan_.hay.size()));
     const int new_nl = static_cast<int>(
         count_newlines(find_scan_.built.data(), find_scan_.built.size()));
-    find_scan_.commit_keep = !source_lines_.empty() && old_nl == new_nl;
+    std::vector<char> updated_kinds;
+    if (!source_lines_.empty() && !find_scan_.hits.empty()) {
+      updated_kinds = compute_replaced_kinds(live, find_scan_.hits,
+                                             find_scan_.opts.replace_with);
+    }
+    find_scan_.commit_keep =
+        !source_lines_.empty() && (old_nl == new_nl || !updated_kinds.empty());
     if (find_scan_.commit_keep) {
       snapshot_endings();
-      find_scan_.commit_kinds = ending_kinds();
+      find_scan_.commit_kinds =
+          !updated_kinds.empty() ? std::move(updated_kinds) : ending_kinds();
+      std::size_t vb = 0;
+      for (char k : find_scan_.commit_kinds) {
+        if (k == 'v') {
+          ++vb;
+        }
+      }
+      virtual_breaks_ = vb;
       ending_restore_ = true;
     } else if (!source_lines_.empty()) {
       source_lines_.clear();
@@ -6917,8 +7429,9 @@ bool MainWindow::pump_replace_commit() {
 
   if (!find_scan_.commit_lines_noted) {
     const bool keep =
-        find_scan_.commit_keep &&
-        static_cast<int>(find_scan_.commit_kinds.size()) == live->get_line_count();
+        find_scan_.commit_keep && commit_swap_buffer_ &&
+        static_cast<int>(find_scan_.commit_kinds.size()) ==
+            commit_swap_buffer_->get_line_count();
     if (!keep) {
       if (!source_lines_.empty()) {
         source_lines_.clear();
@@ -7077,7 +7590,7 @@ bool MainWindow::extract_replace_text(gint64 slice_start_us) {
 
 bool MainWindow::literal_replace_possible(const FindOptions& opts,
                                           const std::string& hay) const {
-  if (opts.entire_word) {
+  if (opts.entire_word || has_virtual_breaks(doc_buffer_)) {
     return false;
   }
   if (opts.case_sensitive) {
@@ -7429,9 +7942,11 @@ int MainWindow::replace_all(const FindOptions& opts) {
     }
     return true;
   };
-  if (!opts.entire_word && (opts.case_sensitive ||
-                            (is_ascii(opts.search_for) && is_ascii(opts.replace_with) &&
-                             is_ascii(whole)))) {
+  const bool vbreaks = has_virtual_breaks(buf);
+  if (!vbreaks && !opts.entire_word &&
+      (opts.case_sensitive ||
+       (is_ascii(opts.search_for) && is_ascii(opts.replace_with) &&
+        is_ascii(whole)))) {
     const Glib::ustring slice =
         (start == 0 && end == static_cast<int>(whole.length()))
             ? whole
@@ -7481,17 +7996,16 @@ int MainWindow::replace_all(const FindOptions& opts) {
     return count;
   }
 
-  struct Hit {
-    int start_off;
-    int end_off;
-  };
-  std::vector<Hit> hits;
+  std::vector<std::pair<int, int>> hits;
   Gtk::TextIter cursor = range_begin;
   Gtk::TextIter match_start, match_end;
-  while (cursor.forward_search(opts.search_for, flags, match_start, match_end,
-                               range_end)) {
+  while (vbreaks ? search_with_virtual_breaks(
+                       buf, cursor, range_end, opts.search_for,
+                       opts.case_sensitive, false, match_start, match_end)
+                 : cursor.forward_search(opts.search_for, flags, match_start,
+                                         match_end, range_end)) {
     if (!opts.entire_word || is_entire_word(match_start, match_end)) {
-      hits.push_back({match_start.get_offset(), match_end.get_offset()});
+      hits.emplace_back(match_start.get_offset(), match_end.get_offset());
     }
     cursor = match_end;
     if (match_start == match_end) {
@@ -7504,6 +8018,11 @@ int MainWindow::replace_all(const FindOptions& opts) {
     return 0;
   }
 
+  std::vector<char> updated_kinds;
+  if (vbreaks) {
+    updated_kinds = compute_replaced_kinds(buf, hits, opts.replace_with);
+  }
+
   // Character offsets, walked forward once. substr() would rescan from
   // the start of the buffer on every hit.
   const char* const base = whole.data();
@@ -7514,19 +8033,19 @@ int MainWindow::replace_all(const FindOptions& opts) {
   std::size_t byte_at = static_cast<std::size_t>(range - base);
   int at = start;
   for (const auto& hit : hits) {
-    if (hit.start_off > at) {
+    if (hit.first > at) {
       const char* from = base + byte_at;
-      const char* to = g_utf8_offset_to_pointer(from, hit.start_off - at);
+      const char* to = g_utf8_offset_to_pointer(from, hit.first - at);
       out.append(from, static_cast<std::size_t>(to - from));
       byte_at = static_cast<std::size_t>(to - base);
-      at = hit.start_off;
+      at = hit.first;
     }
     out.append(opts.replace_with.data(), opts.replace_with.bytes());
-    if (hit.end_off > at) {
+    if (hit.second > at) {
       const char* from = base + byte_at;
-      const char* to = g_utf8_offset_to_pointer(from, hit.end_off - at);
+      const char* to = g_utf8_offset_to_pointer(from, hit.second - at);
       byte_at = static_cast<std::size_t>(to - base);
-      at = hit.end_off;
+      at = hit.second;
     }
   }
   if (at < end) {
@@ -7534,12 +8053,14 @@ int MainWindow::replace_all(const FindOptions& opts) {
     const char* to = g_utf8_offset_to_pointer(from, end - at);
     out.append(from, static_cast<std::size_t>(to - from));
   }
-  apply_bulk_replace(start, end, Glib::ustring(out));
+  apply_bulk_replace(start, end, Glib::ustring(out),
+                     updated_kinds.empty() ? nullptr : &updated_kinds);
   return static_cast<int>(hits.size());
 }
 
 bool MainWindow::apply_bulk_replace(int start_off, int end_off,
-                                    const Glib::ustring& neu) {
+                                    const Glib::ustring& neu,
+                                    const std::vector<char>* explicit_kinds) {
   auto buf = buffer();
   if (!buf) {
     return false;
@@ -7548,11 +8069,15 @@ bool MainWindow::apply_bulk_replace(int start_off, int end_off,
       buf->get_iter_at_offset(start_off).get_text(buf->get_iter_at_offset(end_off));
   const int old_nl = static_cast<int>(count_newlines(old.data(), old.bytes()));
   const int new_nl = static_cast<int>(count_newlines(neu.data(), neu.bytes()));
-  const bool keep = !source_lines_.empty() && old_nl == new_nl;
+  const bool keep = !source_lines_.empty() &&
+                    (old_nl == new_nl ||
+                     (explicit_kinds != nullptr && !explicit_kinds->empty()));
   std::vector<char> kinds;
   if (keep) {
     snapshot_endings();
-    kinds = ending_kinds();
+    kinds = (explicit_kinds != nullptr && !explicit_kinds->empty())
+                ? *explicit_kinds
+                : ending_kinds();
   }
   // A large replace on the attached view makes the next paint shape
   // every line. Detach for the edit, then measure one screen on the way
@@ -7580,6 +8105,7 @@ bool MainWindow::apply_bulk_replace(int start_off, int end_off,
   }
   if (keep && static_cast<int>(kinds.size()) == buf->get_line_count()) {
     remember_source_lines({}, kinds);
+    virtual_breaks_ = count_virtual_breaks_in_source_lines();
   } else if (!source_lines_.empty()) {
     source_lines_.clear();
     clear_ending_history();
@@ -7626,7 +8152,7 @@ void MainWindow::on_find() {
                               Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
       miss.set_secondary_text(
           "Search Selection Only needs a selection.");
-      run_modal(app_, miss);
+      run_window_modal(miss);
     };
     auto bounds_ok = [this, &opts]() {
       Gtk::TextIter begin, end;
@@ -7666,7 +8192,7 @@ void MainWindow::on_find() {
           Gtk::MessageDialog miss(dlg, "Text not found.", false,
                                   Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
           miss.set_secondary_text(opts.search_for);
-          run_modal(app_, miss);
+          run_window_modal(miss);
           return false;
         }
         return true;
@@ -7700,7 +8226,7 @@ void MainWindow::on_find() {
           miss.set_secondary_text(
               "The selection extends past the match, and that match could "
               "not be replaced.");
-          run_modal(app_, miss);
+          run_window_modal(miss);
           return false;
         }
         if (result == ReplaceResult::Aborted) {
@@ -7713,7 +8239,7 @@ void MainWindow::on_find() {
           Gtk::MessageDialog miss(dlg, "Text not found.", false,
                                   Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
           miss.set_secondary_text(opts.search_for);
-          run_modal(app_, miss);
+          run_window_modal(miss);
           return false;
         }
         return true;
@@ -7734,7 +8260,7 @@ void MainWindow::on_find() {
   };
 
   const auto alive = alive_;
-  run_modal(app_, dlg);
+  run_window_modal(dlg);
   if (!*alive) {
     return;
   }
@@ -7770,7 +8296,7 @@ void MainWindow::on_find_next() {
         Gtk::MessageDialog miss(*this, "No text is selected.", false,
                                 Gtk::MESSAGE_INFO, Gtk::BUTTONS_OK, true);
         miss.set_secondary_text("Search Selection Only needs a selection.");
-        run_modal(app_, miss);
+        run_window_modal(miss);
       }
       return;
     }
@@ -7807,7 +8333,7 @@ void MainWindow::on_find_next() {
     Gtk::MessageDialog miss(*this, "Text not found.", false, Gtk::MESSAGE_INFO,
                             Gtk::BUTTONS_OK, true);
     miss.set_secondary_text(find_opts_.search_for);
-    run_modal(app_, miss);
+    run_window_modal(miss);
   }
 }
 
@@ -7835,7 +8361,7 @@ void MainWindow::on_go_to_line() {
   dlg.show_all();
 
   const auto alive = alive_;
-  if (run_modal(app_, dlg) == Gtk::RESPONSE_OK) {
+  if (run_window_modal(dlg) == Gtk::RESPONSE_OK) {
     if (!*alive) {
       return;
     }
@@ -7843,7 +8369,7 @@ void MainWindow::on_go_to_line() {
     if (!parse_go_to_line(entry->get_text().raw(), line)) {
       Gtk::MessageDialog bad(dlg, "Invalid line number.", false,
                              Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
-      run_modal(app_, bad);
+      run_window_modal(bad);
     } else {
       if (line < 1) {
         line = 1;
@@ -7912,7 +8438,7 @@ void MainWindow::apply_tab_width(int spaces) {
 }
 
 void MainWindow::on_tab_width() {
-  if (loading_) {
+  if (loading_ || find_scan_.active) {
     return;
   }
   Gtk::Dialog dlg("Tab Width", *this, true);
@@ -7943,7 +8469,8 @@ void MainWindow::on_tab_width() {
   box->pack_start(*r8, Gtk::PACK_SHRINK);
   dlg.show_all();
 
-  if (run_modal(app_, dlg) == Gtk::RESPONSE_OK) {
+  const auto alive = alive_;
+  if (run_window_modal(dlg) == Gtk::RESPONSE_OK && *alive) {
     int w = 4;
     if (r2->get_active()) {
       w = 2;
@@ -8041,19 +8568,20 @@ void MainWindow::apply_font(const Pango::FontDescription& desc,
 }
 
 void MainWindow::on_font() {
-  if (loading_) {
+  if (loading_ || find_scan_.active) {
     return;
   }
   Gtk::FontChooserDialog dlg("Font", *this);
   dlg.set_font_desc(font_desc_);
-  if (run_modal(app_, dlg) == Gtk::RESPONSE_OK) {
+  const auto alive = alive_;
+  if (run_window_modal(dlg) == Gtk::RESPONSE_OK && *alive) {
     apply_font(dlg.get_font_desc(), true);
   }
 }
 
 
 void MainWindow::on_page_setup() {
-  if (loading_) {
+  if (loading_ || find_scan_.active) {
     return;
   }
   if (!print_settings_) {
@@ -8062,10 +8590,19 @@ void MainWindow::on_page_setup() {
   if (!page_setup_) {
     page_setup_ = Gtk::PageSetup::create();
   }
-  app_.push_reentry();
-  page_setup_ =
+  const auto alive = alive_;
+  auto& app = app_;
+  ++modal_depth_;
+  app.push_reentry();
+  auto updated =
       Gtk::run_page_setup_dialog(*this, page_setup_, print_settings_);
-  app_.pop_reentry();
+  if (*alive && modal_depth_ > 0) {
+    --modal_depth_;
+  }
+  app.pop_reentry();
+  if (*alive) {
+    page_setup_ = updated;
+  }
 }
 
 int MainWindow::measure_print_tab(
@@ -8109,23 +8646,38 @@ int MainWindow::next_print_end(int offset) {
   if (offset >= total) {
     return total;
   }
-  auto iter = buf->get_iter_at_offset(offset);
-  auto line_end = iter;
-  if (!line_end.ends_line()) {
-    line_end.forward_to_line_end();
-  }
-  int end = line_end.get_offset();
-  if (end < total) {
-    auto nl = buf->get_iter_at_offset(end);
-    const gunichar ch = nl.get_char();
-    if (ch == '\n' || ch == '\r') {
-      ++end;
+  const bool vbreaks = has_virtual_breaks(buf);
+  int pos = offset;
+  while (pos < total) {
+    auto iter = buf->get_iter_at_offset(pos);
+    const int line_idx = iter.get_line();
+    auto line_end = iter;
+    if (!line_end.ends_line()) {
+      line_end.forward_to_line_end();
+    }
+    int end = line_end.get_offset();
+    bool stepped_nl = false;
+    if (end < total) {
+      auto nl = buf->get_iter_at_offset(end);
+      const gunichar ch = nl.get_char();
+      if (ch == '\n' || ch == '\r') {
+        ++end;
+        stepped_nl = true;
+      }
+    }
+    if (end <= pos) {
+      end = std::min(total, pos + 1);
+    }
+    pos = end;
+    const bool is_virtual =
+        vbreaks && stepped_nl && line_idx >= 0 &&
+        static_cast<std::size_t>(line_idx) < source_lines_.size() &&
+        source_lines_[static_cast<std::size_t>(line_idx)].kind == 'v';
+    if (!is_virtual) {
+      break;
     }
   }
-  if (end <= offset) {
-    end = std::min(total, offset + 1);
-  }
-  return end;
+  return pos;
 }
 
 double MainWindow::measure_print_chunk(
@@ -8135,8 +8687,8 @@ double MainWindow::measure_print_chunk(
   if (!buf || end <= start) {
     return min_height;
   }
-  const Glib::ustring text = buf->get_iter_at_offset(start).get_text(
-      buf->get_iter_at_offset(end));
+  const Glib::ustring text(extract_logical_range(
+      buf, buf->get_iter_at_offset(start), buf->get_iter_at_offset(end)));
   auto layout = context->create_pango_layout();
   configure_print_layout(layout, context, width_pango);
   layout->set_text(text);
@@ -8306,9 +8858,10 @@ void MainWindow::on_begin_print(
     if (chunk_end <= offset) {
       break;
     }
-    const Glib::ustring text = buf->get_iter_at_offset(offset).get_text(
-        buf->get_iter_at_offset(chunk_end));
-    const int chars = chunk_end - offset;
+    const Glib::ustring text(extract_logical_range(
+        buf, buf->get_iter_at_offset(offset),
+        buf->get_iter_at_offset(chunk_end)));
+    const int chars = static_cast<int>(text.length());
     const bool has_tab = text.find('\t') != Glib::ustring::npos;
     // Measure the line with the print layout. A space-width guess calls a
     // run of W or fullwidth glyphs "simple" and reserves one row, then the
@@ -8473,30 +9026,63 @@ void MainWindow::on_print() {
   op->set_job_name(current_basename());
   op->set_allow_async(false);
 
+  const auto alive = alive_;
+  auto& app = app_;
   Gtk::PrintOperation* raw_op = op.operator->();
   sigc::connection begin_conn = op->signal_begin_print().connect(
-      [this, raw_op](const Glib::RefPtr<Gtk::PrintContext>& context) {
+      [this, alive, raw_op](const Glib::RefPtr<Gtk::PrintContext>& context) {
+        if (!*alive) {
+          return;
+        }
         on_begin_print(context);
         const int n_pages = static_cast<int>(print_page_breaks_.size()) + 1;
         raw_op->set_n_pages(std::max(1, n_pages));
       });
   sigc::connection draw_conn = op->signal_draw_page().connect(
-      sigc::mem_fun(*this, &MainWindow::on_draw_page));
+      [this, alive](const Glib::RefPtr<Gtk::PrintContext>& context,
+                    int page_nr) {
+        if (!*alive) {
+          return;
+        }
+        on_draw_page(context, page_nr);
+      });
 
   try {
-    app_.push_reentry();
+    ++modal_depth_;
+    app.push_reentry();
     const auto result =
         op->run(Gtk::PRINT_OPERATION_ACTION_PRINT_DIALOG, *this);
-    app_.pop_reentry();
+    if (*alive && modal_depth_ > 0) {
+      --modal_depth_;
+    }
+    app.pop_reentry();
+    if (!*alive) {
+      begin_conn.disconnect();
+      draw_conn.disconnect();
+      return;
+    }
     if (result == Gtk::PRINT_OPERATION_RESULT_APPLY) {
       print_settings_ = op->get_print_settings();
     }
   } catch (const Gtk::PrintError& error) {
-    app_.pop_reentry();
+    if (*alive && modal_depth_ > 0) {
+      --modal_depth_;
+    }
+    app.pop_reentry();
+    if (!*alive) {
+      begin_conn.disconnect();
+      draw_conn.disconnect();
+      return;
+    }
     Gtk::MessageDialog err(*this, "Could not print.", false,
                            Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
     err.set_secondary_text(error.what());
-    run_modal(app_, err);
+    run_window_modal(err);
+    if (!*alive) {
+      begin_conn.disconnect();
+      draw_conn.disconnect();
+      return;
+    }
   }
 
   begin_conn.disconnect();
@@ -8519,7 +9105,7 @@ void MainWindow::on_about() {
   dlg.set_logo_icon_name(resolve_app_icon_name());
   std::vector<Glib::ustring> authors{"The Lunduke Journal"};
   dlg.set_authors(authors);
-  run_modal(app_, dlg);
+  run_window_modal(dlg);
 }
 
 }  // namespace lundukeedit

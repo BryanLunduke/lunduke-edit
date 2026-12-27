@@ -163,6 +163,7 @@ Application::~Application() {
     entry.second.disconnect();
   }
   pending_delete_.clear();
+  deferred_deletes_.clear();
   const std::vector<MainWindow*> windows(live_.begin(), live_.end());
   live_.clear();
   focused_ = nullptr;
@@ -310,10 +311,30 @@ void Application::on_window_hidden(MainWindow* window) {
       pending_delete_.count(window) != 0) {
     return;
   }
+  // Never free a window while a modal dialog or nested main loop is on the
+  // stack; wait until reentry_depth_ returns to zero.
+  if (reentry_depth_ > 0) {
+    deferred_deletes_.insert(window);
+    return;
+  }
+  schedule_window_delete(window);
+}
+
+void Application::schedule_window_delete(MainWindow* window) {
+  if (destroying_ || live_.count(window) == 0 ||
+      pending_delete_.count(window) != 0) {
+    return;
+  }
   // Deleting inside the hide signal frees the window while GTK is still
   // delivering the event. Idle runs after the close has finished.
   pending_delete_[window] = Glib::signal_idle().connect([this, window]() {
     pending_delete_.erase(window);
+    if (reentry_depth_ > 0) {
+      if (live_.count(window) != 0) {
+        deferred_deletes_.insert(window);
+      }
+      return false;
+    }
     if (live_.erase(window) != 0) {
       delete window;
     }
@@ -321,10 +342,23 @@ void Application::on_window_hidden(MainWindow* window) {
   });
 }
 
+void Application::flush_deferred_deletes() {
+  if (destroying_ || reentry_depth_ > 0 || deferred_deletes_.empty()) {
+    return;
+  }
+  std::vector<MainWindow*> batch(deferred_deletes_.begin(),
+                                 deferred_deletes_.end());
+  deferred_deletes_.clear();
+  for (auto* window : batch) {
+    schedule_window_delete(window);
+  }
+}
+
 void Application::destroy_window_now(MainWindow* window) {
   if (!window || live_.count(window) == 0) {
     return;
   }
+  deferred_deletes_.erase(window);
   const auto pending = pending_delete_.find(window);
   if (pending != pending_delete_.end()) {
     pending->second.disconnect();
@@ -376,6 +410,7 @@ void Application::pop_reentry() {
     --reentry_depth_;
   }
   if (reentry_depth_ == 0) {
+    flush_deferred_deletes();
     drain_deferred_opens();
   }
 }

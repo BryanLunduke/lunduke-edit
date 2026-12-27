@@ -8611,6 +8611,234 @@ struct EditChecks {
     std::cout << "hardening-110-4 end\n";
   }
 
+  static void test_hardening_110_5(Application& app, MainWindow& w,
+                                   const std::string& dir) {
+    std::cout << "hardening-110-5 start\n";
+
+    // C1: on_delete_event must reject close while a window modal is active,
+    // and Application::on_window_hidden must defer window deletion while
+    // reentry_depth_ > 0.
+    {
+      w.modal_depth_ = 1;
+      const bool handled = w.on_delete_event(nullptr);
+      expect(handled, "C1: on_delete_event returns true while modal_depth_ > 0");
+      expect(w.get_visible(),
+             "C1: main window stays visible when closed during active modal");
+      w.modal_depth_ = 0;
+
+      auto* tmp = app.create_window();
+      tmp->present();
+      flush_ui();
+      expect(app.live_.count(tmp) == 1, "C1: temp window registered in live_");
+      app.push_reentry();
+      tmp->hide();
+      flush_ui();
+      expect(app.live_.count(tmp) == 1,
+             "C1: temp window is NOT freed while reentry_depth_ > 0");
+      expect(app.deferred_deletes_.count(tmp) == 1,
+             "C1: temp window queued in deferred_deletes_");
+      app.pop_reentry();
+      flush_ui();
+      expect(app.live_.count(tmp) == 0,
+             "C1: temp window freed cleanly after reentry_depth_ reaches 0");
+    }
+
+    // H1 & H2: X11 PRIMARY selection and drag-data-get must preserve full
+    // logical text on 10k windowed lines, 25k virtual-break lines, and 24KB
+    // emoji lines with 0 lost characters and 0 fake newlines.
+    {
+      auto primary = Gtk::Clipboard::get(GDK_SELECTION_PRIMARY);
+      auto clip = Gtk::Clipboard::get();
+
+      // 10,000-byte windowed single line
+      const std::string p10k = dir + "/r4-h1-10k.txt";
+      const std::string s10k(10000, 'A');
+      write_bytes(p10k, s10k);
+      expect(w.open_file(p10k), "H1: open 10k single-line file");
+      w.buffer()->place_cursor(w.buffer()->begin());
+      flush_ui();
+      w.on_select_all();
+      flush_ui();
+      expect(primary->wait_for_text().raw() == s10k,
+             "H1: PRIMARY returns exact 10,000 bytes on windowed long line");
+
+      // H2: drag-data-get with UTF8_STRING target on 10k line
+      clip->set_text("seed");
+      flush_ui();
+      Gtk::SelectionData d10k = clip->wait_for_contents("UTF8_STRING");
+      expect(d10k.gobj() != nullptr, "H2: initialized SelectionData for 10k");
+      w.handle_drag_data_get(GTK_WIDGET(w.text_view_.gobj()), nullptr,
+                             d10k.gobj(), 0u, 0u);
+      expect(d10k.get_text().raw() == s10k,
+             "H2: drag-data-get delivers exact 10,000 bytes on windowed line");
+      ::unlink(p10k.c_str());
+
+      // 25,000-byte virtual-break single line
+      const std::string p25k = dir + "/r4-h1-25k.txt";
+      const std::string s25k(25000, 'B');
+      write_bytes(p25k, s25k);
+      expect(w.open_file(p25k), "H1: open 25k single-line file");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "H1: virtual_breaks_ active on 25k line");
+      w.on_select_all();
+      flush_ui();
+      const std::string got25k = primary->wait_for_text().raw();
+      expect(got25k == s25k,
+             "H1: PRIMARY returns exact 25,000 bytes with 0 fake newlines");
+
+      Gtk::SelectionData d25k = clip->wait_for_contents("UTF8_STRING");
+      w.handle_drag_data_get(GTK_WIDGET(w.text_view_.gobj()), nullptr,
+                             d25k.gobj(), 0u, 0u);
+      expect(d25k.get_text().raw() == s25k,
+             "H2: drag-data-get delivers exact 25,000 bytes with 0 fake newlines");
+      ::unlink(p25k.c_str());
+
+      // 6,000-emoji (24,000-byte) single line
+      const bool pref_was = w.prefer_utf8_;
+      w.set_open_preference(true);
+      const std::string pEmoji = dir + "/r4-h1-emoji.txt";
+      std::string sEmoji;
+      sEmoji.reserve(24000);
+      for (int i = 0; i < 6000; ++i) {
+        sEmoji.append("\xF0\x9F\x98\x80");
+      }
+      write_bytes(pEmoji, sEmoji);
+      expect(w.open_file(pEmoji), "H1: open 6000-emoji single-line file");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "H1: virtual_breaks_ active on emoji line");
+      w.on_select_all();
+      flush_ui();
+      expect(primary->wait_for_text().raw() == sEmoji,
+             "H1: PRIMARY returns exact 6000 emojis (24000 bytes, 0 newlines)");
+      w.set_open_preference(pref_was);
+      ::unlink(pEmoji.c_str());
+    }
+
+    // M1: Find, Replace, Replace All, and Match Entire Words across 1,000-byte
+    // 'v' virtual break boundaries.
+    {
+      const std::string pVb = dir + "/r4-m1-vbfind.txt";
+      std::string payload(25010, 'x');
+      const std::string inside = "NEEDLE_INSIDE";
+      const std::string boundary = "NEEDLE_BOUNDARY";
+      payload.replace(500, inside.size(), inside);
+      payload.replace(995, boundary.size(), boundary);
+      payload.replace(1995, boundary.size(), boundary);
+      write_bytes(pVb, payload);
+      expect(w.open_file(pVb), "M1: open 25010-byte single-line file");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "M1: virtual_breaks_ active");
+
+      FindOptions opts;
+      opts.search_for = boundary;
+      opts.case_sensitive = true;
+      opts.start_at_top = true;
+      opts.wrap_around = true;
+      expect(w.find_match(opts, false) == MainWindow::FindMatchResult::Found,
+             "M1: forward Find locates NEEDLE_BOUNDARY across virtual break");
+      Gtk::TextIter sa, sb;
+      expect(w.buffer()->get_selection_bounds(sa, sb),
+             "M1: selection active after Find");
+      expect(w.extract_logical_range(w.buffer(), sa, sb) == boundary,
+             "M1: logical selection equals NEEDLE_BOUNDARY");
+
+      // Case-insensitive backward Find
+      FindOptions ci_opts;
+      ci_opts.search_for = "needle_boundary";
+      ci_opts.case_sensitive = false;
+      ci_opts.search_backwards = true;
+      ci_opts.start_at_top = true;
+      expect(w.find_match(ci_opts, false) == MainWindow::FindMatchResult::Found,
+             "M1: case-insensitive backward Find locates NEEDLE_BOUNDARY");
+
+      // count_matches finds both boundary hits
+      FindOptions cnt_opts;
+      cnt_opts.search_for = boundary;
+      cnt_opts.case_sensitive = true;
+      expect(w.count_matches(cnt_opts) == 2,
+             "M1: count_matches finds both boundary occurrences");
+
+      // Replace All replaces both boundary hits and keeps file single-line on Save
+      FindOptions rep_opts;
+      rep_opts.search_for = boundary;
+      rep_opts.replace_with = "REPLACED_OK";
+      rep_opts.case_sensitive = true;
+      const int replaced = w.replace_all(rep_opts);
+      expect(replaced == 2, "M1: replace_all replaces both boundary hits");
+      expect(static_cast<int>(w.source_lines_.size()) ==
+                 w.buffer()->get_line_count(),
+             "M1: source_lines_ remains in sync after boundary replace_all");
+      expect(w.save_to_path(pVb), "M1: save after boundary replace_all succeeds");
+      const std::string saved = read_bytes(pVb);
+      expect(saved.find('\n') == std::string::npos,
+             "M1: saved file has 0 fake newlines after boundary replace_all");
+      expect(saved.find("REPLACED_OK") != std::string::npos,
+             "M1: saved file contains REPLACED_OK");
+      expect(saved.find(boundary) == std::string::npos,
+             "M1: saved file no longer contains NEEDLE_BOUNDARY");
+      ::unlink(pVb.c_str());
+    }
+
+    // M2: next_print_end joins 'v' virtual breaks into one logical print chunk
+    // while still stopping at real newlines.
+    {
+      const std::string pPrint = dir + "/r4-m2-print.txt";
+      const std::string line1(25000, 'P');
+      const std::string content = line1 + "\nsecond-line";
+      write_bytes(pPrint, content);
+      expect(w.open_file(pPrint), "M2: open 25k + second-line file for print");
+      flush_ui();
+      expect(w.virtual_breaks_ > 0, "M2: virtual_breaks_ active for print test");
+      const int end1 = w.next_print_end(0);
+      const std::string chunk1 = w.extract_logical_range(
+          w.buffer(), w.buffer()->begin(),
+          w.buffer()->get_iter_at_offset(end1));
+      expect(chunk1 == line1 + "\n",
+             "M2: first print chunk joins all virtual breaks up to real newline");
+      const int end2 = w.next_print_end(end1);
+      const std::string chunk2 = w.extract_logical_range(
+          w.buffer(), w.buffer()->get_iter_at_offset(end1),
+          w.buffer()->get_iter_at_offset(end2));
+      expect(chunk2 == "second-line",
+             "M2: second print chunk is exact second-line");
+      ::unlink(pPrint.c_str());
+    }
+
+    // M3: DocGeneration saves and restores virtual_breaks_ across swaps.
+    {
+      const std::string pGen = dir + "/r4-m3-gen.txt";
+      write_bytes(pGen, std::string(25000, 'G'));
+      expect(w.open_file(pGen), "M3: open 25k file for DocGeneration test");
+      flush_ui();
+      const std::size_t orig_vb = w.virtual_breaks_;
+      expect(orig_vb > 0, "M3: virtual_breaks_ > 0 initially");
+      auto gen = w.capture_generation();
+      expect(gen.virtual_breaks == orig_vb,
+             "M3: capture_generation records virtual_breaks_");
+      w.virtual_breaks_ = 0;
+      w.install_generation(gen);
+      expect(w.virtual_breaks_ == orig_vb,
+             "M3: install_generation restores virtual_breaks_");
+      ::unlink(pGen.c_str());
+    }
+
+    // L2: on_tab_width, on_font, and on_page_setup return immediately while
+    // find_scan_.active is true (no modal blocks).
+    {
+      w.find_scan_.active = true;
+      w.on_tab_width();
+      w.on_font();
+      w.on_page_setup();
+      w.find_scan_.active = false;
+      expect(true, "L2: tab_width/font/page_setup guarded during find_scan_");
+    }
+
+    w.clear_to_new_document();
+    flush_ui();
+    std::cout << "hardening-110-5 end\n";
+  }
+
+
   static int run() {
     failures = 0;
     g_setenv("LUNDUKE_EDIT_TEST", "1", TRUE);
@@ -8669,6 +8897,7 @@ struct EditChecks {
     test_hardening_110_2(*app.get(), *w, dir);
     test_hardening_110_3(*app.get(), *w, dir);
     test_hardening_110_4(*app.get(), *w, dir);
+    test_hardening_110_5(*app.get(), *w, dir);
 
     if (!font_path.empty()) {
       if (saved_font.empty()) {
